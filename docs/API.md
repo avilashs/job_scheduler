@@ -55,7 +55,7 @@ curl -X POST $API/v1/jobs -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key:
 |---|---|
 | `type` | `script` (Python file in S3), `container` (any image), `spark` (driver Job; executors created by Spark) |
 | `spec` | depends on `type`; unknown fields are rejected. Literal env names containing PASSWORD / SECRET / TOKEN / API_KEY are refused: use `secret_env` |
-| `schedule.kind` | `immediate` (default, starts now), `once` (needs `run_at`, with a UTC offset), `cron` (5 fields or `@daily`-style; the minimum interval is configurable, default 60 s) |
+| `schedule.kind` | `immediate` (default, starts now), `once` (needs `run_at`, with a UTC offset), `cron` (5 fields or `@daily`-style; the minimum interval is configurable, default 60 s). Six-field expressions are off by default; when enabled, the sixth field is **seconds, last**: `* * * * * */2` is every 2 seconds |
 | `priority` | 1–101. 101 = urgent (strictly first); 67–100 high; 34–66 normal; 1–33 low. It also sets the Kubernetes PriorityClass tier |
 | `max_retries` | 0–10; the total number of attempts is `max_retries + 1`. Exit code 42 is never retried |
 | `Idempotency-Key` | the same key always returns the same job id and creates one job |

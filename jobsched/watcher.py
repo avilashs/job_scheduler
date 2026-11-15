@@ -255,6 +255,6 @@ class Watcher:
                 self.stop.wait(self.s.poll_interval_s)
         finally:
             self.stop.set()
+            self.leader.release()          # hand leadership over NOW: closing the Kafka consumers below can take seconds
             for t in threads:
                 t.join(5)
-            self.leader.release()

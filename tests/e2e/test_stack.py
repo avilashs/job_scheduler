@@ -105,7 +105,7 @@ def test_two_watchers_fire_a_cron_job_exactly_once_per_tick_and_survive_a_leader
     second = Watcher(settings, pool=pool, cache=cache, bus=bus, kube=watcher_kube)
     e.start("consumer", "watcher", "executor")
     with running(second):
-        jid = e.submit(job_cmd("tick", schedule="cron", cron="*/2 * * * * *", max_retries=0))
+        jid = e.submit(job_cmd("tick", schedule="cron", cron="* * * * * */2", max_retries=0))
         wait_for(lambda: len(e.runs(jid)) >= 3, 40, what="three ticks")
         first_leader = e.watcher if e.watcher.leader.has else second
         first_leader.stop.set()                                       # the leader dies; the other must take over
@@ -117,6 +117,7 @@ def test_two_watchers_fire_a_cron_job_exactly_once_per_tick_and_survive_a_leader
     assert len(set(sched)) == len(sched), "a tick produced two runs"
     assert all(r["attempt"] == 1 for r in runs)
     gaps = {round((b - a).total_seconds()) for a, b in zip(sched, sched[1:])}
+    assert all(g % 2 == 0 and g <= 12 for g in gaps), (gaps, [x.isoformat() for x in sched])
     assert all(g % 2 == 0 and g <= 12 for g in gaps), gaps          # ticks stay on the 2s grid (some are skipped while the leader changes)
     jobs = kubectl("-n", "tenant-acme", "get", "jobs", "-o", "name").split()
     assert len(jobs) == len(runs), (len(jobs), len(runs))           # exactly one Kubernetes Job per run: no duplicate execution

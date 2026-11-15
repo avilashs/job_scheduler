@@ -10,7 +10,7 @@ from jobsched.config import Settings
 
 def api_error(status, message=""):
     import json
-    return ApiException(status=status, reason="x", http_resp=NS(status=status, reason="x", data=json.dumps({"message": message}), getheaders=lambda: {}))
+    return ApiException(status=status, reason="x", http_resp=NS(status=status, reason="x", data=json.dumps({"message": message}).encode(), getheaders=lambda: {}, headers={}))
 
 
 def test_kubernetes_errors_are_classified_so_the_executor_can_choose_defer_fail_or_retry():
