@@ -30,6 +30,12 @@ class Settings:
     recover_grace_s: float = 60.0         # a scheduled run with no DB row after this long is re-queued (Redis loss recovery)
     cancel_ttl_s: int = 86400
 
+    # --- queue sweeper: what happens to runs that wait too long in QUEUED -----------------------
+    queue_timeout_s: float = 3600.0        # default per-run limit; a job can override it (0 = never)
+    queue_timeout_action: str = "requeue"  # requeue = move back to scheduled and process | expire = remove and notify
+    max_requeues: int = 3                  # after this many requeues the run expires
+    requeue_delay_s: float = 30.0          # backoff base between requeues
+
     # --- priority lanes (Kafka has no per-message priority, so lanes are separate topics) ---
     lane_weights: str = "high:100,normal:10,low:1"   # weighted consumption; "urgent" (101) is always drained first
 

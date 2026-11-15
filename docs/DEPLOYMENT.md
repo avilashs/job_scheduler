@@ -328,8 +328,12 @@ promtool check rules <(kubectl get prometheusrule -n monitoring jobsched -o json
   `next_run_at` as soon as a run is queued there, so a Redis data loss would lose those runs. The leader Watcher therefore
   reconciles against the database every poll: a scheduled run with no run row `JOBSCHED_RECOVER_GRACE_S` (default 60 s)
   after its time, or a retry still waiting long after its backoff, is re-queued with the same deterministic run id
-  (verified by flushing Redis mid-flight). Still lost: runs *deferred for quota* that existed only in Redis; they stay
-  `QUEUED`. Run Redis with AOF persistence and a replica anyway.
+  (verified by flushing Redis mid-flight). Runs *deferred for quota* that were lost with Redis stay `QUEUED` until the queue
+  sweeper (below) requeues or expires them. Run Redis with AOF persistence and a replica anyway.
+- **Queued runs do not wait forever.** After `JOBSCHED_QUEUE_TIMEOUT_S` (default 1 h, per-job override) a run still in `QUEUED` is
+  moved back to scheduled (up to `JOBSCHED_MAX_REQUEUES`, default 3) and then expired, and each transition is published on the
+  `<prefix>.notify` topic. Nothing in this repo consumes that topic: connect your chat / e-mail / paging bridge to it
+  (message format in API.md).
 - **Executors at full capacity** pause their Kafka partitions but keep polling, so long jobs holding every slot do not get
   the executor evicted from its consumer groups (verified with a 6 s poll limit and a 10 s hold).
 - A Pod Security rejection of a *pod* (as opposed to the Job) is not visible at Job creation, because Pod Security

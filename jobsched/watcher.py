@@ -8,6 +8,8 @@
             backoff in the sorted set, then re-queues. Exhausted or non-retryable runs go to the dead-letter topic
   Sweeper   lists executor heartbeat Leases; runs of an executor whose lease expired are re-queued, and the next
             executor attaches to the still-running Kubernetes Job instead of starting a second copy
+  Queue     moves runs that waited too long in QUEUED on: back to scheduled (with backoff, up to a limit) or expired
+            (removed, so they can never start later). Either way a notification is published to <prefix>.notify
   Triggers  consumes external event triggers from Kafka
 
 The Watcher never writes the job database: it publishes commands for the Consumer Service. Only the leader (a
@@ -35,6 +37,13 @@ from .scheduling import trigger_run
 
 log = logging.getLogger("jobsched.watcher")
 LEADER_LOCK = 7_320_001
+
+
+def queue_decision(row: dict, s: Settings) -> str:
+    """'requeue' while the job allows it and requeues remain, otherwise 'expire'. Per-job settings win over the platform defaults."""
+    action = row.get("on_queue_timeout") or s.queue_timeout_action
+    limit = row["max_requeues"] if row.get("max_requeues") is not None else s.max_requeues
+    return "requeue" if action == "requeue" and row["run_requeues"] < limit else "expire"
 
 
 class Leader:
@@ -113,6 +122,50 @@ class Watcher:
                 n += 1
         return n
 
+    # ---- queue sweeper -------------------------------------------------------------------
+    def notify(self, kind: str, run: dict, **extra) -> None:
+        """Operator notification on <prefix>.notify. Subscribe a notifier (chat, e-mail, pager) to this topic."""
+        self.bus.send(self.topics.notify, run["tenant_id"], {
+            "type": kind, "at": iso(utcnow()), "tenant_id": run["tenant_id"], "job_id": run["job_id"], "run_id": run["run_id"],
+            "job_name": run.get("name"), "attempt": run["attempt"], "priority": run["priority"], **extra}, flush=False)
+
+    def sweep_queued(self) -> int:
+        """A run can sit in QUEUED because a lane is backlogged, no executor is running, or a message was lost. After the job's
+        queue timeout it is either moved back to scheduled and processed, or expired and removed, and the operator is notified."""
+        with self.pool.connection() as conn:
+            rows = db.stale_queued(conn, self.s.queue_timeout_s, 200)
+        n, now = 0, utcnow()
+        for r in rows:
+            rid, att = str(r["run_id"]), r["run_attempt"]
+            if self.cache.is_deferring(rid, att):
+                continue                                           # alive in a quota-deferral loop; that loop has its own limit
+            waited = (now - r["run_queued_at"]).total_seconds()
+            limit = r["queue_timeout_s"] if r["queue_timeout_s"] is not None else self.s.queue_timeout_s
+            run = build_run(r, {"namespace": r["namespace"]}, r["run_scheduled_for"], attempt=att, trigger=r["run_trigger"])
+            run["run_id"] = rid
+            if queue_decision(r, self.s) == "requeue":
+                requeues = r["run_requeues"] + 1
+                if not self.cache.once(f"requeue:{rid}:{att}:{requeues}", 3600):
+                    continue                                       # another replica / an earlier poll already did this one
+                run["requeues"] = requeues
+                delay = backoff_delay(requeues, self.s.requeue_delay_s, 900)
+                self.bus.send(self.topics.state, run["job_id"], {"type": "run.requeue", "run_id": rid, "tenant_id": run["tenant_id"],
+                                                                 "expected": r["run_requeues"]}, flush=False)
+                self.cache.schedule_run(run, now.timestamp() + delay)
+                self.notify("run.requeued", run, waited_s=round(waited), queue_timeout_s=limit, requeues=requeues,
+                            max_requeues=r["max_requeues"] if r["max_requeues"] is not None else self.s.max_requeues, retry_in_s=round(delay))
+                metrics.QUEUE_REQUEUED.inc()
+            else:
+                if not self.cache.once(f"expire:{rid}:{att}", 3600):
+                    continue
+                msg = f"waited {round(waited)}s in the queue (limit {limit}s, requeued {r['run_requeues']}x) and was not started"
+                self.bus.send(self.topics.state, run["job_id"], run_event(run, "EXPIRED", reason="QueueTimeout", error=msg), flush=False)
+                self.notify("run.expired", run, waited_s=round(waited), queue_timeout_s=limit, requeues=r["run_requeues"], reason=msg)
+                metrics.QUEUE_EXPIRED.inc()
+            n += 1
+        self.bus.flush()
+        return n
+
     # ---- releaser -----------------------------------------------------------------------
     def release_once(self) -> int:
         now = time.time()
@@ -153,6 +206,7 @@ class Watcher:
             if (now - parse_iso(first)).total_seconds() > self.s.defer_give_up_s:
                 return self.dead_letter(run, "QuotaWaitExceeded", msg.get("error", ""))
             nxt = {**run, "first_deferred_at": first, "deferrals": run.get("deferrals", 0) + 1}
+            self.cache.mark_deferring(run["run_id"], run["attempt"], int(self.s.defer_max_s * 3) + 10)
             self.cache.schedule_run(nxt, now.timestamp() + backoff_delay(nxt["deferrals"], self.s.defer_base_s, self.s.defer_max_s))
             return
         attempt = run["attempt"]
@@ -172,6 +226,7 @@ class Watcher:
     def dead_letter(self, run: dict, reason: str, error: str) -> None:
         self.bus.send(self.topics.state, run["job_id"], run_event(run, "FAILED", error=error, reason=reason, dead_lettered=True), flush=False)
         self.bus.send(self.topics.dead, run["run_id"], {"run": run, "reason": reason, "error": error, "attempts": run["attempt"]}, flush=False)
+        self.notify("run.dead_lettered", run, reason=reason, error=error[:500], attempts=run["attempt"])
         self.bus.flush()
         metrics.DEAD_LETTERS.labels(reason).inc()
         metrics.RUN_RESULTS.labels("dead").inc()
@@ -245,7 +300,7 @@ class Watcher:
             while not self.stop.is_set():
                 try:
                     if self.leader.acquire():
-                        for step in (self.poll_once, self.recover_lost_runs, self.sweep_executors):
+                        for step in (self.poll_once, self.recover_lost_runs, self.sweep_queued, self.sweep_executors):
                             try:
                                 step()
                             except Exception as e:   # noqa: BLE001 - one failing step must not stop the others

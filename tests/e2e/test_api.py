@@ -94,6 +94,7 @@ def test_a_new_job_is_readable_immediately_and_then_persisted(api):
     ({"spec": {"image": "x", "resources": {"cpu": "lots"}}}, "cpu"),
     ({"spec": {"image": "x", "surprise": 1}}, "surprise"),
     ({"tags": ["Has Space"]}, "tag"),
+    ({"on_queue_timeout": "delete"}, "on_queue_timeout"), ({"queue_timeout_s": -1}, "queue_timeout_s"), ({"max_requeues": 11}, "max_requeues"),
     ({"type": "spark", "spec": {"application": "a.jar"}}, "main_class"),
     ({"type": "spark", "spec": {"application": "a.py", "conf": {"spark.kubernetes.namespace": "kube-system"}}}, "managed by the platform"),
     ({"type": "script", "spec": {"uri": "https://evil.example/x.py"}}, "uri"),
@@ -116,6 +117,18 @@ def test_cron_frequency_limits_apply_with_production_settings(settings, pool, ca
         r = post("* * * * * *")
         assert r.status_code == 422 and "seconds" in r.text
         assert post("@daily").status_code == 202
+
+
+def test_the_queue_timeout_policy_is_stored_and_returned(api):
+    far = {"kind": "once", "run_at": "2099-01-01T00:00:00Z"}
+    jid = api.post("/v1/jobs", json=job(schedule=far, queue_timeout_s=900, on_queue_timeout="expire", max_requeues=2), headers=api.h()).json()["job_id"]
+    persisted(api, jid)
+    j = api.get(f"/v1/jobs/{jid}", headers=api.h()).json()
+    assert (j["queue_timeout_s"], j["on_queue_timeout"], j["max_requeues"]) == (900, "expire", 2)
+    plain = api.post("/v1/jobs", json=job(schedule=far), headers=api.h()).json()["job_id"]       # unset = the platform default
+    persisted(api, plain)
+    j = api.get(f"/v1/jobs/{plain}", headers=api.h()).json()
+    assert (j["queue_timeout_s"], j["on_queue_timeout"], j["max_requeues"]) == (None, None, None)
 
 
 def test_a_tenant_cannot_exceed_its_maximum_priority(api):

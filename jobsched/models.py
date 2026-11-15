@@ -14,8 +14,8 @@ CPU_RE = re.compile(r"^(\d+m|\d+(\.\d+)?)$")
 MEM_RE = re.compile(r"^\d+(Mi|Gi)$")
 ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 TAG_RE = re.compile(r"^[a-z0-9][a-z0-9._:-]{0,39}$")
-RUN_STATES = ("QUEUED", "RUNNING", "RETRYING", "SUCCESS", "FAILED", "CANCELLED")
-TERMINAL = ("SUCCESS", "FAILED", "CANCELLED")
+RUN_STATES = ("QUEUED", "RUNNING", "RETRYING", "SUCCESS", "FAILED", "CANCELLED", "EXPIRED")
+TERMINAL = ("SUCCESS", "FAILED", "CANCELLED", "EXPIRED")
 JOB_TYPES = ("script", "container", "spark")
 
 
@@ -148,6 +148,10 @@ class JobIn(_Strict):
     max_retries: int = Field(default=3, ge=0, le=10)
     timeout_s: int = Field(default=3600, ge=1, le=86400)
     retry_backoff_s: Optional[int] = Field(default=None, ge=1, le=3600)
+    # What happens to a run that waits in the queue too long: None = the platform default. queue_timeout_s=0 disables it.
+    queue_timeout_s: Optional[int] = Field(default=None, ge=0, le=604800)
+    on_queue_timeout: Optional[Literal["requeue", "expire"]] = None
+    max_requeues: Optional[int] = Field(default=None, ge=0, le=10)
 
     @field_validator("tags")
     @classmethod

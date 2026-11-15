@@ -1,7 +1,7 @@
 """Redis: the exact-timestamp schedule (sorted set), run payloads, cancel requests, rate limiter, poll marker.
 
 Keys (all prefixed jobsched:):
-  schedule              ZSET  member "<run_id>:<attempt>:<deferrals>", score = unix time the run becomes due
+  schedule              ZSET  member "<run_id>:<attempt>:<deferrals>.<requeues>", score = unix time the run becomes due
   run:<id>:<attempt>    STR   the run message (JSON); lets the Watcher release, retry and adopt without the DB
   guard:<id>:<att>:<n>  STR   "already scheduled" marker; makes scheduling idempotent across watcher replicas
   cancel                ZSET  run ids with a pending cancel request, score = request time (trimmed by age)
@@ -59,7 +59,7 @@ class Cache:
 
     def schedule_run(self, run: dict, due_ts: float) -> bool:
         """Queue a run for release at due_ts. False if this (run, attempt, deferral round) was already scheduled."""
-        rid, att, epoch = run["run_id"], run["attempt"], run.get("deferrals", 0)
+        rid, att, epoch = run["run_id"], run["attempt"], f'{run.get("deferrals", 0)}.{run.get("requeues", 0)}'
         return bool(self._schedule(
             keys=[f"{self.P}guard:{rid}:{att}:{epoch}", self.run_key(rid, att), f"{self.P}schedule"],
             args=[json.dumps(run, default=str), due_ts, self.s.run_payload_ttl_s, f"{rid}:{att}:{epoch}"]))
@@ -82,6 +82,13 @@ class Cache:
 
     def schedule_size(self) -> int:
         return self.r.zcard(f"{self.P}schedule")
+
+    def mark_deferring(self, run_id: str, attempt: int, ttl_s: int) -> None:
+        """A run waiting for tenant quota is alive in a deferral loop; the queue sweeper must leave it to that loop."""
+        self.r.set(f"{self.P}deferring:{run_id}:{attempt}", "1", ex=ttl_s)
+
+    def is_deferring(self, run_id: str, attempt: int) -> bool:
+        return bool(self.r.exists(f"{self.P}deferring:{run_id}:{attempt}"))
 
     def once(self, name: str, ttl_s: int) -> bool:
         """True for the first caller within ttl_s (SET NX): a cheap cross-replica 'do this at most once'."""

@@ -193,7 +193,7 @@ element-by-element mapping, the verification evidence, and the open interpretati
 | Trigger Service | `watcher` (cron / one-shot polling) + API (manual, webhook) + Kafka event triggers | One Redis sorted set gives exact-timestamp release; run ids are idempotent. |
 | Scheduler (admission, queues) | `watcher` + `executor` | **Priority lanes** (Kafka topics, weights 100:10:1) replace the per-tenant deficit-round-robin queue; quota admission is an advisory pre-check in the executor, not a DB ledger. |
 | Submitter + State Syncer | `executor` | One process submits and tracks, with a single label-filtered Job watch. |
-| Reconciler / GC | `watcher` (executor-lease sweeper) | Re-queues runs of dead executors; the next executor **adopts** the still-running Job. No orphan/LOST sweep. |
+| Reconciler / GC | `watcher` (executor-lease sweeper, queue sweeper, Redis-loss recovery) | Re-queues runs of dead executors (the next executor **adopts** the still-running Job); moves runs that wait too long in `QUEUED` back to scheduled or expires them, with notifications. No orphan/LOST sweep. |
 | Metadata DB + outbox | PostgreSQL (`schema/jobs.sql`) written only by the `consumer` (Consumer Service) | Commands arrive on a Kafka topic instead of an outbox table. |
 | Distributed locking | PostgreSQL advisory lock (leader), deterministic run ids, deterministic Kubernetes names | Replaces shard leases: the dispatch layer has no per-shard state to fence. |
 

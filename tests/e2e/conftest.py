@@ -176,7 +176,8 @@ from jobsched.watcher import Watcher  # noqa: E402
 
 
 def job_cmd(name="j", *, type_="container", sim="success", out=None, schedule="immediate", run_at=None, cron=None,
-            priority=50, max_retries=2, tenant="acme", job_id=None, version=1, timeout_s=120, args=None, next_run_at=None):
+            priority=50, max_retries=2, tenant="acme", job_id=None, version=1, timeout_s=120, args=None, next_run_at=None,
+            queue_timeout_s=None, on_queue_timeout=None, max_requeues=None):
     spec = {"image": "busybox:1.36", "command": ["sh", "-c", "true"], "args": args or [],
             "env": {"SIM": sim, **({"SIM_OUT": out} if out else {})}}
     now = datetime.now(timezone.utc)
@@ -185,7 +186,7 @@ def job_cmd(name="j", *, type_="container", sim="success", out=None, schedule="i
     return {"type": "job.upsert", "job_id": job_id or str(uuid.uuid4()), "tenant_id": tenant, "version": version, "base_version": None,
             "name": name, "description": "", "tags": [], "job_type": type_, "spec": spec, "schedule_kind": schedule, "cron_expr": cron,
             "timezone": "UTC", "run_at": run_at.isoformat() if run_at else None, "next_run_at": nxt.isoformat(), "status": "ACTIVE",
-            "priority": priority, "max_retries": max_retries, "timeout_s": timeout_s, "retry_backoff_s": None,
+            "priority": priority, "max_retries": max_retries, "timeout_s": timeout_s, "retry_backoff_s": None, "queue_timeout_s": queue_timeout_s, "on_queue_timeout": on_queue_timeout, "max_requeues": max_requeues,
             "search_text": name, "actor": "test"}
 
 

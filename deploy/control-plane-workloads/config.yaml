@@ -18,6 +18,10 @@ data:
   JOBSCHED_LANE_WEIGHTS: "high:100,normal:10,low:1"
   JOBSCHED_MIN_CRON_INTERVAL_S: "60"
   JOBSCHED_MAX_CONCURRENT: "20"
+  JOBSCHED_QUEUE_TIMEOUT_S: "3600"          # a run may wait this long in QUEUED (a job can override; 0 = never) ...
+  JOBSCHED_QUEUE_TIMEOUT_ACTION: requeue    # ... then it is moved back to scheduled (requeue) or removed (expire) ...
+  JOBSCHED_MAX_REQUEUES: "3"                # ... and expires after this many requeues. Every transition is notified on <prefix>.notify
+  JOBSCHED_REQUEUE_DELAY_S: "30"
   JOBSCHED_LEASE_NAMESPACE: jobsched-system
   JOBSCHED_LEASE_DURATION_S: "15"
   JOBSCHED_LEASE_RENEW_S: "5"

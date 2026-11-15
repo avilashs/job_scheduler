@@ -10,10 +10,10 @@ from psycopg_pool import ConnectionPool
 from .config import Settings
 
 JOB_COLS = ("job_id, tenant_id, name, description, tags, type, spec, schedule_kind, cron_expr, timezone, run_at, "
-            "next_run_at, priority, max_retries, timeout_s, retry_backoff_s, status, version, created_by, created_at, "
+            "next_run_at, priority, max_retries, timeout_s, retry_backoff_s, queue_timeout_s, on_queue_timeout, max_requeues, status, version, created_by, created_at, "
             "updated_at, last_scheduled_at")
 RUN_COLS = ("run_id, job_id, tenant_id, scheduled_for, trigger, state, attempt, max_retries, priority, lane, executor_id, "
-            "k8s_namespace, k8s_name, cancel_requested, dead_lettered, error, reason, output, not_before, created_at, "
+            "k8s_namespace, k8s_name, cancel_requested, requeue_count, dead_lettered, error, reason, output, not_before, created_at, "
             "queued_at, started_at, finished_at, updated_at")
 
 
@@ -133,3 +133,15 @@ def lost_retries(conn, grace_s: float, limit: int) -> list[dict]:
         f"{_qualified_job_cols()}, t.namespace FROM job_runs r JOIN jobs j ON j.job_id = r.job_id JOIN tenants t ON t.tenant_id = j.tenant_id "
         "WHERE r.state = 'RETRYING' AND NOT r.cancel_requested AND r.not_before < now() - make_interval(secs => %s) LIMIT %s",
         (grace_s, limit)).fetchall()
+
+
+def stale_queued(conn, default_timeout_s: float, limit: int) -> list[dict]:
+    """QUEUED runs that have waited longer than their job's queue timeout (or the platform default). 0 disables it."""
+    return conn.execute(
+        f"SELECT r.run_id AS run_id, r.attempt AS run_attempt, r.scheduled_for AS run_scheduled_for, r.trigger AS run_trigger, "
+        f"r.queued_at AS run_queued_at, r.requeue_count AS run_requeues, {_qualified_job_cols()}, t.namespace "
+        "FROM job_runs r JOIN jobs j ON j.job_id = r.job_id JOIN tenants t ON t.tenant_id = j.tenant_id "
+        "WHERE r.state = 'QUEUED' AND NOT r.cancel_requested AND r.queued_at IS NOT NULL "
+        "AND COALESCE(j.queue_timeout_s, %(d)s) > 0 "
+        "AND r.queued_at < now() - make_interval(secs => COALESCE(j.queue_timeout_s, %(d)s)) "
+        "ORDER BY r.queued_at LIMIT %(l)s", {"d": default_timeout_s, "l": limit}).fetchall()

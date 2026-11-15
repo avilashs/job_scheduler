@@ -58,6 +58,9 @@ curl -X POST $API/v1/jobs -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key:
 | `schedule.kind` | `immediate` (default, starts now), `once` (needs `run_at`, with a UTC offset), `cron` (5 fields or `@daily`-style; the minimum interval is configurable, default 60 s). Six-field expressions are off by default; when enabled, the sixth field is **seconds, last**: `* * * * * */2` is every 2 seconds |
 | `priority` | 1–101. 101 = urgent (strictly first); 67–100 high; 34–66 normal; 1–33 low. It also sets the Kubernetes PriorityClass tier |
 | `max_retries` | 0–10; the total number of attempts is `max_retries + 1`. Exit code 42 is never retried |
+| `queue_timeout_s` | how long a run may wait in `QUEUED` before the queue sweeper acts (default 3600; `0` = never) |
+| `on_queue_timeout` | `requeue` (move it back to scheduled and process it; the default) or `expire` (remove it and notify) |
+| `max_requeues` | 0–10 (default 3): requeues allowed before the run expires |
 | `Idempotency-Key` | the same key always returns the same job id and creates one job |
 
 Response: `{"job_id": "...", "status": "ACCEPTED", "version": 1, "next_run_at": "...", "run_id": "..."}` (`run_id` for `immediate`).
@@ -99,7 +102,7 @@ Returns `{"total": n, "items": [{...job..., "rank": 0.07}]}`.
 | `POST /v1/runs/{run_id}/cancel` | cancel; a running Job is deleted within a few seconds |
 
 States: `QUEUED` → `RUNNING` → `SUCCESS`; a failed attempt goes `RETRYING` (retry count = `attempt - 1`) → `QUEUED` again;
-terminal: `SUCCESS`, `FAILED` (with `dead_lettered`), `CANCELLED`. A run that waits for tenant quota stays `QUEUED`
+terminal: `SUCCESS`, `FAILED` (with `dead_lettered`), `CANCELLED`, `EXPIRED` (it waited in the queue past its limit and was never started). A run that waits for tenant quota stays `QUEUED`
 without using a retry. Small results (a JSON object written to the container's termination message, up to 4 KiB)
 appear in `output`.
 
@@ -123,3 +126,24 @@ per distinct key; replays collapse; a `tenant_id` that does not own the job is i
 
 `GET /healthz` (liveness) · `GET /readyz` (PostgreSQL and Redis reachable). Every component, the API included, serves Prometheus
 `/metrics` on a separate internal port (9090), never on the public API port.
+
+## Queue timeouts and notifications
+
+A run can wait in `QUEUED` because a priority lane is backlogged, no executor is running, or a message was lost. The Watcher's
+queue sweeper acts once a run has waited longer than its job's `queue_timeout_s`:
+
+| Action | What happens | Run afterwards |
+|---|---|---|
+| `requeue` (while `requeue_count < max_requeues`) | moved back to *scheduled* after an exponential backoff, then published to its lane again; the timeout restarts | still `QUEUED`, `requeue_count` +1, `reason: RequeuedAfterQueueTimeout` |
+| `expire` (policy, or requeues used up) | removed: it can never start later, even if a copy is still in a lane | terminal `EXPIRED`, `error` says how long it waited |
+
+A run that is waiting for **tenant quota** is left to its own deferral loop; the sweeper takes over only if that loop disappears.
+Use `POST /v1/jobs/{id}/trigger` to run an expired job again.
+
+Every transition is published as JSON on the Kafka topic `<prefix>.notify` (subscribe a chat, e-mail or paging bridge to it):
+
+```json
+{"type": "run.requeued",      "tenant_id": "acme", "job_id": "...", "run_id": "...", "job_name": "nightly-report", "attempt": 1, "waited_s": 3601, "queue_timeout_s": 3600, "requeues": 1, "max_requeues": 3, "retry_in_s": 30}
+{"type": "run.expired",       "...": "...", "waited_s": 3601, "requeues": 3, "reason": "waited 3601s in the queue (limit 3600s, requeued 3x) and was not started"}
+{"type": "run.dead_lettered", "...": "...", "reason": "BackoffLimitExceeded", "error": "...", "attempts": 4}
+```

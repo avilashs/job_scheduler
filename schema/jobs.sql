@@ -31,6 +31,9 @@ CREATE TABLE IF NOT EXISTS jobs (
   max_retries       int  NOT NULL CHECK (max_retries BETWEEN 0 AND 10),
   timeout_s         int  NOT NULL CHECK (timeout_s BETWEEN 1 AND 86400),
   retry_backoff_s   int,
+  queue_timeout_s   int CHECK (queue_timeout_s BETWEEN 0 AND 604800),   -- NULL = platform default, 0 = never time out
+  on_queue_timeout  text CHECK (on_queue_timeout IN ('requeue', 'expire')),  -- NULL = platform default
+  max_requeues      int CHECK (max_requeues BETWEEN 0 AND 10),
   status            text NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'PAUSED', 'COMPLETED', 'DELETED')),
   version           int  NOT NULL DEFAULT 1,         -- optimistic concurrency for edits
   created_by        text NOT NULL,
@@ -54,7 +57,7 @@ CREATE TABLE IF NOT EXISTS job_runs (
   tenant_id        text NOT NULL,
   scheduled_for    timestamptz NOT NULL,
   trigger          text NOT NULL DEFAULT 'schedule', -- schedule | manual | webhook | event
-  state            text NOT NULL CHECK (state IN ('QUEUED', 'RUNNING', 'RETRYING', 'SUCCESS', 'FAILED', 'CANCELLED')),
+  state            text NOT NULL,   -- QUEUED | RUNNING | RETRYING | SUCCESS | FAILED | CANCELLED | EXPIRED (constraint below)
   attempt          int  NOT NULL DEFAULT 1,          -- retries used = attempt - 1
   max_retries      int,
   priority         int  NOT NULL,
@@ -63,6 +66,7 @@ CREATE TABLE IF NOT EXISTS job_runs (
   k8s_namespace    text,
   k8s_name         text,
   cancel_requested boolean NOT NULL DEFAULT false,
+  requeue_count    int NOT NULL DEFAULT 0,           -- times the queue sweeper moved this run back to scheduled
   dead_lettered    boolean NOT NULL DEFAULT false,
   error            text,
   reason           text,
@@ -76,6 +80,16 @@ CREATE TABLE IF NOT EXISTS job_runs (
   updated_at       timestamptz NOT NULL DEFAULT now()
 );
 ALTER TABLE job_runs ADD COLUMN IF NOT EXISTS owned_since timestamptz;
+ALTER TABLE job_runs ADD COLUMN IF NOT EXISTS requeue_count int NOT NULL DEFAULT 0;
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS queue_timeout_s int CHECK (queue_timeout_s BETWEEN 0 AND 604800);
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS on_queue_timeout text CHECK (on_queue_timeout IN ('requeue', 'expire'));
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS max_requeues int CHECK (max_requeues BETWEEN 0 AND 10);
+DO $$ BEGIN
+  ALTER TABLE job_runs DROP CONSTRAINT IF EXISTS job_runs_state_check;
+  ALTER TABLE job_runs ADD CONSTRAINT job_runs_state_check
+    CHECK (state IN ('QUEUED', 'RUNNING', 'RETRYING', 'SUCCESS', 'FAILED', 'CANCELLED', 'EXPIRED'));
+END $$;
+CREATE INDEX IF NOT EXISTS job_runs_queued ON job_runs (queued_at) WHERE state = 'QUEUED';
 CREATE INDEX IF NOT EXISTS job_runs_job      ON job_runs (job_id, scheduled_for DESC);
 CREATE INDEX IF NOT EXISTS job_runs_tenant   ON job_runs (tenant_id, state, created_at DESC);
 CREATE INDEX IF NOT EXISTS job_runs_running  ON job_runs (executor_id) WHERE state IN ('QUEUED', 'RUNNING');

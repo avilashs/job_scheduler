@@ -21,6 +21,7 @@ class Topics:
         self.retry = f"{p}.retry"          # failed attempts, read by the Watcher
         self.dead = f"{p}.dead"            # runs that exhausted their retries or can never succeed
         self.triggers = f"{p}.triggers"    # external event triggers
+        self.notify = f"{p}.notify"        # operator notifications: run.requeued, run.expired, run.dead_lettered
         self._run = {lane: f"{p}.run.{lane}" for lane in LANES}
 
     def group(self, name: str) -> str:
@@ -33,7 +34,7 @@ class Topics:
         return [self._run[l] for l in LANES]
 
     def all(self) -> list[str]:
-        return [self.state, self.retry, self.dead, self.triggers, *self.run_topics()]
+        return [self.state, self.retry, self.dead, self.triggers, self.notify, *self.run_topics()]
 
 
 def ensure_topics(s: Settings, topics: Topics) -> None:

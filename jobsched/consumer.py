@@ -28,14 +28,15 @@ from .config import Settings
 from .db import make_pool
 
 log = logging.getLogger("jobsched.consumer")
-TERMINAL_SQL = "('SUCCESS','FAILED','CANCELLED')"
+TERMINAL_SQL = "('SUCCESS','FAILED','CANCELLED','EXPIRED')"
 
 JOB_INSERT = """
 INSERT INTO jobs (job_id, tenant_id, name, description, tags, type, spec, schedule_kind, cron_expr, timezone, run_at,
-                  next_run_at, priority, max_retries, timeout_s, retry_backoff_s, status, version, created_by, search_text)
+                  next_run_at, priority, max_retries, timeout_s, retry_backoff_s, queue_timeout_s, on_queue_timeout, max_requeues,
+                  status, version, created_by, search_text)
 VALUES (%(job_id)s, %(tenant_id)s, %(name)s, %(description)s, %(tags)s, %(job_type)s, %(spec)s, %(schedule_kind)s,
         %(cron_expr)s, %(timezone)s, %(run_at)s, %(next_run_at)s, %(priority)s, %(max_retries)s, %(timeout_s)s,
-        %(retry_backoff_s)s, %(status)s, %(version)s, %(actor)s, %(search_text)s)
+        %(retry_backoff_s)s, %(queue_timeout_s)s, %(on_queue_timeout)s, %(max_requeues)s, %(status)s, %(version)s, %(actor)s, %(search_text)s)
 ON CONFLICT (job_id) DO NOTHING
 """
 
@@ -43,7 +44,8 @@ JOB_EDIT = """
 UPDATE jobs SET name = %(name)s, description = %(description)s, tags = %(tags)s, type = %(job_type)s, spec = %(spec)s,
        schedule_kind = %(schedule_kind)s, cron_expr = %(cron_expr)s, timezone = %(timezone)s, run_at = %(run_at)s,
        next_run_at = %(next_run_at)s, priority = %(priority)s, max_retries = %(max_retries)s, timeout_s = %(timeout_s)s,
-       retry_backoff_s = %(retry_backoff_s)s, status = %(status)s, version = %(version)s, search_text = %(search_text)s,
+       retry_backoff_s = %(retry_backoff_s)s, queue_timeout_s = %(queue_timeout_s)s, on_queue_timeout = %(on_queue_timeout)s,
+       max_requeues = %(max_requeues)s, status = %(status)s, version = %(version)s, search_text = %(search_text)s,
        updated_at = now()
 WHERE job_id = %(job_id)s AND tenant_id = %(tenant_id)s AND version = %(base_version)s AND status <> 'DELETED'
 """
@@ -88,7 +90,8 @@ WHERE job_runs.state NOT IN {TERMINAL_SQL}
 def _job_upsert(conn, c: dict) -> list:
     p = dict(c)
     p["spec"], p["tags"] = Jsonb(c["spec"]), list(c.get("tags", []))
-    p.setdefault("retry_backoff_s", None)
+    for k in ("retry_backoff_s", "queue_timeout_s", "on_queue_timeout", "max_requeues"):
+        p.setdefault(k, None)
     if c.get("base_version") is None:
         conn.execute(JOB_INSERT, p)
     else:
@@ -130,7 +133,8 @@ def _run_event(conn, c: dict) -> list:
                  "VALUES (%s, %s, %s, %s::timestamptz, %s, %s, %s) ON CONFLICT DO NOTHING",
                  (c["run_id"], c["attempt"], c["state"], c["ts"], c.get("reason"), c.get("executor_id"),
                   (c.get("error") or "")[:1000] or None))
-    return []
+    # An expired run must never start later: flag it like a cancel so a copy still sitting in Redis or a Kafka lane is dropped.
+    return [("cancel_add", c["run_id"])] if c["state"] == "EXPIRED" else []
 
 
 def _run_cancel(conn, c: dict) -> list:
@@ -149,7 +153,16 @@ def _run_cancel(conn, c: dict) -> list:
     return [("cancel_add", c["run_id"])]
 
 
-HANDLERS = {"job.upsert": _job_upsert, "job.status": _job_status, "job.advance": _job_advance,
+def _run_requeue(conn, c: dict) -> list:
+    """The sweeper moved a stale QUEUED run back to scheduled. Compare-and-set on the counter makes replays no-ops;
+    queued_at restarts so the run gets a fresh timeout."""
+    conn.execute("UPDATE job_runs SET requeue_count = requeue_count + 1, queued_at = now(), reason = 'RequeuedAfterQueueTimeout', "
+                 "updated_at = now() WHERE run_id = %s AND tenant_id = %s AND state = 'QUEUED' AND requeue_count = %s",
+                 (c["run_id"], c["tenant_id"], c["expected"]))
+    return []
+
+
+HANDLERS = {"run.requeue": _run_requeue, "job.upsert": _job_upsert, "job.status": _job_status, "job.advance": _job_advance,
             "run.event": _run_event, "run.cancel": _run_cancel}
 
 

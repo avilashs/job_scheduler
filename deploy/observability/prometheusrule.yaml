@@ -142,6 +142,16 @@ spec:
           labels: { severity: warning }
           annotations:
             summary: "Runs were dead-lettered ({{ $labels.reason }}). Inspect with GET /v1/runs?dead=true."
+        - alert: JobschedRunsExpiredInQueue
+          expr: sum(increase(jobsched_queue_expired_total[15m])) > 0
+          labels: { severity: warning }
+          annotations:
+            summary: "Queued runs expired without ever starting. Check executor capacity and tenant quotas (details on the notify topic)."
+        - alert: JobschedQueueBacklogRequeues
+          expr: sum(increase(jobsched_queue_requeued_total[30m])) > 10
+          labels: { severity: warning }
+          annotations:
+            summary: "Many queued runs are being requeued: runs are waiting longer than their queue timeout."
         - alert: JobschedExecutorLost
           expr: increase(jobsched_run_adoptions_total[15m]) > 0
           labels: { severity: warning }

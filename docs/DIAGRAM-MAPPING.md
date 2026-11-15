@@ -99,6 +99,9 @@ who gets capacity and who is preempted when the cluster is full.
   finished).
 - **Triggers beyond the diagram:** manual (`POST /v1/jobs/{id}/trigger`), signed webhooks (HMAC, 5-minute replay window)
   and Kafka event triggers, all idempotent by key.
+- **Queue timeouts.** A run stuck in `QUEUED` (backlogged lane, no executor, lost message) is moved on by the Watcher's queue
+  sweeper: moved back to scheduled and processed (bounded, with backoff) or expired and removed so it can never start later,
+  with a notification on `<prefix>.notify` either way. Policy is per job (`queue_timeout_s`, `on_queue_timeout`, `max_requeues`).
 - **Recovery after cache loss.** If Redis loses the in-flight schedule, the Watcher re-queues the missing runs from the
   database (same run ids, so nothing duplicates); see DEPLOYMENT.md step 8.
 - **Saturated executors stay in their consumer groups** (partitions paused, polling continues), and each lane has its own

@@ -40,6 +40,7 @@ def job_view(row: dict, *, persisted: bool = True) -> dict:
         "schedule": {"kind": row["schedule_kind"], "cron": row.get("cron_expr"), "run_at": row.get("run_at"), "timezone": row.get("timezone", "UTC")},
         "priority": row["priority"], "lane": lane_for(row["priority"]), "tier": tier_for(row["priority"]),
         "max_retries": row["max_retries"], "timeout_s": row["timeout_s"], "retry_backoff_s": row.get("retry_backoff_s"),
+        "queue_timeout_s": row.get("queue_timeout_s"), "on_queue_timeout": row.get("on_queue_timeout"), "max_requeues": row.get("max_requeues"),
         "status": row["status"], "version": row["version"], "next_run_at": row.get("next_run_at"),
         "last_scheduled_at": row.get("last_scheduled_at"), "created_by": row.get("created_by"),
         "created_at": row.get("created_at"), "updated_at": row.get("updated_at"), "persisted": persisted,
@@ -48,7 +49,7 @@ def job_view(row: dict, *, persisted: bool = True) -> dict:
 
 def run_view(row: dict) -> dict:
     out = {k: row[k] for k in ("run_id", "job_id", "scheduled_for", "trigger", "state", "attempt", "max_retries", "priority", "lane",
-                               "executor_id", "k8s_namespace", "k8s_name", "cancel_requested", "dead_lettered", "error", "reason",
+                               "executor_id", "k8s_namespace", "k8s_name", "cancel_requested", "requeue_count", "dead_lettered", "error", "reason",
                                "output", "not_before", "queued_at", "started_at", "finished_at")}
     out["retries_used"] = max(0, row["attempt"] - 1)
     out["run_id"], out["job_id"] = str(out["run_id"]), str(out["job_id"])
@@ -108,7 +109,8 @@ def create_app(s: Settings | None = None, *, pool=None, cache: Cache | None = No
         return {"type": "job.upsert", "job_id": job_id, "tenant_id": p.tenant, "version": version, "base_version": base_version,
                 "name": body.name, "description": body.description, "tags": body.tags, "job_type": body.type, "spec": body.spec,
                 **sched, "status": status, "priority": body.priority, "max_retries": body.max_retries, "timeout_s": body.timeout_s,
-                "retry_backoff_s": body.retry_backoff_s, "search_text": body.search_text(), "actor": p.sub}
+                "retry_backoff_s": body.retry_backoff_s, "queue_timeout_s": body.queue_timeout_s, "on_queue_timeout": body.on_queue_timeout,
+                "max_requeues": body.max_requeues, "search_text": body.search_text(), "actor": p.sub}
 
     def check_priority(body: JobIn, tenant: dict) -> None:
         if body.priority > tenant["max_priority"]:
