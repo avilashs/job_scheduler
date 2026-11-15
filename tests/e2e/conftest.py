@@ -180,7 +180,8 @@ def job_cmd(name="j", *, type_="container", sim="success", out=None, schedule="i
     spec = {"image": "busybox:1.36", "command": ["sh", "-c", "true"], "args": args or [],
             "env": {"SIM": sim, **({"SIM_OUT": out} if out else {})}}
     now = datetime.now(timezone.utc)
-    nxt = next_run_at or (run_at if schedule == "once" else now)
+    from jobsched.schedule import next_cron
+    nxt = next_run_at or (run_at if schedule == "once" else next_cron(cron, "UTC", now) if schedule == "cron" else now)
     return {"type": "job.upsert", "job_id": job_id or str(uuid.uuid4()), "tenant_id": tenant, "version": version, "base_version": None,
             "name": name, "description": "", "tags": [], "job_type": type_, "spec": spec, "schedule_kind": schedule, "cron_expr": cron,
             "timezone": "UTC", "run_at": run_at.isoformat() if run_at else None, "next_run_at": nxt.isoformat(), "status": "ACTIVE",

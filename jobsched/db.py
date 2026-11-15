@@ -109,3 +109,27 @@ def search_jobs(conn, tenant_id: str, *, q: str | None, status=None, type_=None,
     rows = conn.execute(f"SELECT {JOB_COLS}, {rank} AS rank FROM jobs WHERE {w} "
                         "ORDER BY rank DESC, created_at DESC, job_id LIMIT %(limit)s OFFSET %(offset)s", args).fetchall()
     return rows, total
+
+
+def _qualified_job_cols() -> str:
+    return ", ".join("j." + c.strip() for c in JOB_COLS.split(","))
+
+
+def lost_scheduled_runs(conn, grace_s: float, limit: int) -> list[dict]:
+    """Jobs whose latest scheduled run (last_scheduled_at) has no run row long after its time: it was queued in Redis and
+    Redis lost it. Only the most recent tick within a day is recovered (missed ticks coalesce, as everywhere else)."""
+    return conn.execute(
+        f"SELECT {_qualified_job_cols()}, t.namespace FROM jobs j JOIN tenants t USING (tenant_id) "
+        "WHERE j.last_scheduled_at IS NOT NULL AND t.enabled AND j.status IN ('ACTIVE', 'COMPLETED') "
+        "AND j.last_scheduled_at < now() - make_interval(secs => %s) AND j.last_scheduled_at > now() - interval '1 day' "
+        "AND NOT EXISTS (SELECT 1 FROM job_runs r WHERE r.job_id = j.job_id AND r.scheduled_for = j.last_scheduled_at AND r.trigger = 'schedule') "
+        "LIMIT %s", (grace_s, limit)).fetchall()
+
+
+def lost_retries(conn, grace_s: float, limit: int) -> list[dict]:
+    """Runs still RETRYING long after their backoff ended: the next attempt was held in Redis and Redis lost it."""
+    return conn.execute(
+        f"SELECT r.run_id AS run_id, r.attempt AS run_attempt, r.scheduled_for AS run_scheduled_for, r.trigger AS run_trigger, "
+        f"{_qualified_job_cols()}, t.namespace FROM job_runs r JOIN jobs j ON j.job_id = r.job_id JOIN tenants t ON t.tenant_id = j.tenant_id "
+        "WHERE r.state = 'RETRYING' AND NOT r.cancel_requested AND r.not_before < now() - make_interval(secs => %s) LIMIT %s",
+        (grace_s, limit)).fetchall()

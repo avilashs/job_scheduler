@@ -14,6 +14,7 @@ from kubernetes.client.rest import ApiException
 
 log = logging.getLogger("jobsched.kube")
 LEASE_LABEL = "jobsched.io/component"
+REQ_TIMEOUT = 30          # seconds: a stalled apiserver must never freeze the executor loop
 
 
 class KubeError(Exception):
@@ -67,9 +68,9 @@ class Kube:
         ns = obj["metadata"]["namespace"]
         try:
             if obj["kind"] == "Job":
-                self.batch.create_namespaced_job(ns, obj)
+                self.batch.create_namespaced_job(ns, obj, _request_timeout=REQ_TIMEOUT)
             elif obj["kind"] == "ConfigMap":
-                self.core.create_namespaced_config_map(ns, obj)
+                self.core.create_namespaced_config_map(ns, obj, _request_timeout=REQ_TIMEOUT)
             else:
                 raise ValueError(f"unsupported kind {obj['kind']}")
         except (ApiException, urllib3.exceptions.HTTPError, OSError) as e:
@@ -77,7 +78,7 @@ class Kube:
 
     def get_job(self, ns: str, name: str):
         try:
-            return self.batch.read_namespaced_job(name, ns)
+            return self.batch.read_namespaced_job(name, ns, _request_timeout=REQ_TIMEOUT)
         except ApiException as e:
             if e.status == 404:
                 return None
@@ -85,7 +86,7 @@ class Kube:
 
     def delete_job(self, ns: str, name: str) -> bool:
         try:
-            self.batch.delete_namespaced_job(name, ns, propagation_policy="Foreground")
+            self.batch.delete_namespaced_job(name, ns, propagation_policy="Foreground", _request_timeout=REQ_TIMEOUT)
             return True
         except ApiException as e:
             if e.status == 404:
@@ -94,7 +95,7 @@ class Kube:
 
     def delete_configmap(self, ns: str, name: str) -> None:
         try:
-            self.core.delete_namespaced_config_map(name, ns)
+            self.core.delete_namespaced_config_map(name, ns, _request_timeout=REQ_TIMEOUT)
         except ApiException as e:
             if e.status != 404:
                 log.warning("delete configmap %s/%s: %s", ns, name, _message(e))
@@ -102,7 +103,7 @@ class Kube:
     def pod_result(self, ns: str, job_name: str) -> dict:
         """What the job's pod reported: exit code, reason and the termination message (small outputs go there)."""
         try:
-            pods = self.core.list_namespaced_pod(ns, label_selector=f"job-name={job_name}").items
+            pods = self.core.list_namespaced_pod(ns, label_selector=f"job-name={job_name}", _request_timeout=REQ_TIMEOUT).items
         except ApiException:
             return {}
         for pod in sorted(pods, key=lambda p: p.metadata.creation_timestamp, reverse=True):
@@ -114,7 +115,7 @@ class Kube:
 
     def quotas(self, ns: str) -> list:
         try:
-            return self.core.list_namespaced_resource_quota(ns).items
+            return self.core.list_namespaced_resource_quota(ns, _request_timeout=REQ_TIMEOUT).items
         except ApiException as e:
             raise classify(e) from e
 
@@ -125,7 +126,7 @@ class Kube:
         rv = None
         while not stop.is_set():
             try:
-                kw = {"label_selector": selector, "timeout_seconds": 240}
+                kw = {"label_selector": selector, "timeout_seconds": 240, "_request_timeout": 300}
                 if rv:
                     kw["resource_version"] = rv
                 for ev in watch.Watch().stream(self.batch.list_job_for_all_namespaces, **kw):
@@ -149,7 +150,7 @@ class Kube:
     def renew_lease(self, ns: str, name: str, duration_s: int, holder: str) -> None:
         body = {"spec": {"renewTime": now_micro(), "leaseDurationSeconds": duration_s, "holderIdentity": holder}}
         try:
-            self.coord.patch_namespaced_lease(name, ns, body, _content_type="application/merge-patch+json")
+            self.coord.patch_namespaced_lease(name, ns, body, _content_type="application/merge-patch+json", _request_timeout=REQ_TIMEOUT)
         except ApiException as e:
             if e.status != 404:
                 raise
@@ -157,14 +158,15 @@ class Kube:
             self.coord.create_namespaced_lease(ns, {
                 "apiVersion": "coordination.k8s.io/v1", "kind": "Lease",
                 "metadata": {"name": name, "labels": {LEASE_LABEL: "executor"}},
-                "spec": {"holderIdentity": holder, "leaseDurationSeconds": duration_s, "acquireTime": now, "renewTime": now}})
+                "spec": {"holderIdentity": holder, "leaseDurationSeconds": duration_s, "acquireTime": now, "renewTime": now}},
+                                              _request_timeout=REQ_TIMEOUT)
 
     def list_leases(self, ns: str) -> list:
-        return self.coord.list_namespaced_lease(ns, label_selector=f"{LEASE_LABEL}=executor").items
+        return self.coord.list_namespaced_lease(ns, label_selector=f"{LEASE_LABEL}=executor", _request_timeout=REQ_TIMEOUT).items
 
     def delete_lease(self, ns: str, name: str) -> None:
         try:
-            self.coord.delete_namespaced_lease(name, ns)
+            self.coord.delete_namespaced_lease(name, ns, _request_timeout=REQ_TIMEOUT)
         except ApiException as e:
             if e.status != 404:
                 raise

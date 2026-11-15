@@ -81,6 +81,7 @@ def make_consumer(s: Settings, group: str, topics: list[str], *, on_assign=None,
     cfg = {"bootstrap.servers": s.kafka_bootstrap, "group.id": group, "enable.auto.commit": False,
            "auto.offset.reset": "earliest", "session.timeout.ms": 10000, "max.poll.interval.ms": 300000}
     cfg.update(extra)
+    cfg["session.timeout.ms"] = min(cfg["session.timeout.ms"], cfg["max.poll.interval.ms"])    # Kafka rejects session > max.poll
     c = Consumer(cfg)
     c.subscribe(topics, **({"on_assign": on_assign} if on_assign else {}))
     return c

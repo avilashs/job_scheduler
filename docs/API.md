@@ -1,6 +1,6 @@
 # API reference
 
-Base path `/v1`. JSON in, JSON out. Interactive OpenAPI docs are served at `/docs` (disable at the ingress in production).
+Base path `/v1`. JSON in, JSON out. Interactive OpenAPI docs (`/docs`, `/openapi.json`) are off by default; set `JOBSCHED_API_DOCS=true` to serve them.
 
 ## Authentication and limits
 
@@ -121,5 +121,5 @@ per distinct key; replays collapse; a `tenant_id` that does not own the job is i
 
 ## Operations
 
-`GET /healthz` (liveness) · `GET /readyz` (PostgreSQL and Redis reachable) · `GET /metrics` (Prometheus). Every other component
-exposes `/metrics` on port 9090.
+`GET /healthz` (liveness) · `GET /readyz` (PostgreSQL and Redis reachable). Every component, the API included, serves Prometheus
+`/metrics` on a separate internal port (9090), never on the public API port.

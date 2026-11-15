@@ -93,6 +93,26 @@ class Watcher:
         self.polls += 1
         return queued
 
+    # ---- recovery after Redis data loss -------------------------------------------------
+    def recover_lost_runs(self) -> int:
+        """Redis holds runs between 'scheduled' and 'released' (and retries during their backoff). If it loses them, the DB still
+        says a run should exist: re-queue it. Safe when nothing was lost: the scheduling guard makes it a no-op."""
+        with self.pool.connection() as conn:
+            lost, retries = db.lost_scheduled_runs(conn, self.s.recover_grace_s, 200), db.lost_retries(conn, self.s.recover_grace_s, 200)
+        n, now = 0, time.time()
+        for j in lost:
+            run = build_run(j, {"namespace": j["namespace"]}, j["last_scheduled_at"], trigger="schedule")
+            if self.cache.schedule_run(run, now):
+                log.warning("re-queueing run %s of job %s: it was lost with the schedule cache", run["run_id"], run["job_id"])
+                n += 1
+        for r in retries:
+            run = build_run(r, {"namespace": r["namespace"]}, r["run_scheduled_for"], attempt=r["run_attempt"] + 1, trigger=r["run_trigger"])
+            run["run_id"] = str(r["run_id"])                       # same run (manual/event runs carry a random discriminator)
+            if self.cache.schedule_run(run, now):
+                log.warning("re-queueing retry %s of run %s: it was lost with the schedule cache", run["attempt"], run["run_id"])
+                n += 1
+        return n
+
     # ---- releaser -----------------------------------------------------------------------
     def release_once(self) -> int:
         now = time.time()
@@ -225,8 +245,11 @@ class Watcher:
             while not self.stop.is_set():
                 try:
                     if self.leader.acquire():
-                        self.poll_once()
-                        self.sweep_executors()
+                        for step in (self.poll_once, self.recover_lost_runs, self.sweep_executors):
+                            try:
+                                step()
+                            except Exception as e:   # noqa: BLE001 - one failing step must not stop the others
+                                log.warning("%s failed: %s", step.__name__, e)
                 except Exception as e:   # noqa: BLE001
                     log.warning("poll cycle failed: %s", e)
                 self.stop.wait(self.s.poll_interval_s)

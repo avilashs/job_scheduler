@@ -55,13 +55,14 @@ def test_the_four_components_run_as_separate_processes_and_shut_down_cleanly(tmp
     pool.close()
     import redis
     redis.Redis.from_url(s.redis_url).flushdb()
+    api_metrics = free_port()
     ports = {n: free_port() for n in ("consumer", "watcher", "executor")}
     procs = {
         "consumer": Proc("consumer", {**base, "JOBSCHED_METRICS_PORT": str(ports["consumer"])}, tmp_path),
         "watcher": Proc("watcher", {**base, "JOBSCHED_METRICS_PORT": str(ports["watcher"]), "KUBECONFIG": kubeconfig("watcher")}, tmp_path),
         "executor": Proc("executor", {**base, "JOBSCHED_METRICS_PORT": str(ports["executor"]), "KUBECONFIG": kubeconfig("submitter"),
                                       "JOBSCHED_EXECUTOR_ID": "proc-ex"}, tmp_path),
-        "api": Proc("api", {**base, "PORT": str(api_port), "JOBSCHED_METRICS_PORT": str(free_port())}, tmp_path),
+        "api": Proc("api", {**base, "PORT": str(api_port), "JOBSCHED_METRICS_PORT": str(api_metrics)}, tmp_path),
     }
     codes = {}
     try:
@@ -80,7 +81,8 @@ def test_the_four_components_run_as_separate_processes_and_shut_down_cleanly(tmp
         assert 'jobsched_runs_published_total{lane="normal"} 1.0' in m("watcher")
         assert 'jobsched_runs_started_total{lane="normal",type="container"} 1.0' in m("executor")
         assert "jobsched_consumer_batch_size_count" in m("consumer")
-        assert "jobsched_jobs_submitted_total" in httpx.get(f"{url}/metrics").text
+        assert "jobsched_jobs_submitted_total" in httpx.get(f"http://127.0.0.1:{api_metrics}/metrics").text
+        assert httpx.get(f"{url}/metrics").status_code == 404 and httpx.get(f"{url}/docs").status_code == 404   # not on the public port
         assert wait_for(lambda: kubectl("-n", "jobsched-system", "get", "lease", "jobsched-executor-proc-ex", "-o", "name").strip(), 10, what="the executor's heartbeat lease")
         # graceful shutdown: SIGTERM exits 0, and the executor removes its lease so the Watcher can adopt its runs at once
         codes["executor"] = procs["executor"].stop()

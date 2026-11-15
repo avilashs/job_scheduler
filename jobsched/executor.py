@@ -45,14 +45,39 @@ class JobConsumer:
 
     def __init__(self, s: Settings, topics: Topics):
         self.topics = topics
-        self.consumers = {lane: make_consumer(s, topics.group("executor"), [topics.run(lane)], on_assign=self._on_assign) for lane in LANES}
+        # One consumer group PER LANE: lanes join and rebalance independently (one shared group would rebalance
+        # all four lanes every time any lane's consumer joined, which made startup take tens of seconds).
+        self.consumers = {lane: make_consumer(s, topics.group(f"executor-{lane}"), [topics.run(lane)], on_assign=self._on_assign,
+                                              **{"max.poll.interval.ms": s.kafka_max_poll_interval_ms}) for lane in LANES}
+        self.assign_events = 0
+        self.paused = False
         self.buf: dict[str, collections.deque] = {lane: collections.deque() for lane in LANES}
         self.wrr = WeightedLanes(parse_weights(s.lane_weights))
         self.pending: dict[tuple[str, int], int] = {}
         self.ready = False
 
     def _on_assign(self, _consumer, _partitions) -> None:
+        self.assign_events += 1
         self.ready = False                       # new partitions (startup or rebalance): re-check before picking again
+
+    def set_saturated(self, saturated: bool) -> None:
+        """No free slot: stop fetching (pause) but keep polling. A consumer that does not poll for max.poll.interval.ms
+        (5 min by default) is evicted from its group, which long-running jobs holding every slot would otherwise cause."""
+        if saturated:
+            for lane, c in self.consumers.items():
+                parts = c.assignment()
+                if parts:
+                    c.pause(parts)                 # idempotent; also covers partitions assigned after a rebalance
+                m = c.poll(0)                      # keeps the membership alive; paused partitions return nothing
+                if m is not None and not m.error():
+                    self.buf[lane].append(m)
+            self.paused = True
+        elif self.paused:
+            for c in self.consumers.values():
+                parts = c.assignment()
+                if parts:
+                    c.resume(parts)
+            self.paused = False
 
     @staticmethod
     def _backlog(c) -> bool:
@@ -173,6 +198,7 @@ class Executor:
                 with self.lock:
                     free = self.s.max_concurrent - len(self.tracked)
                 metrics.EXECUTOR_SLOTS_USED.set(self.s.max_concurrent - free)
+                self.consumer.set_saturated(free <= 0)
                 got = self.consumer.next(0.3) if free > 0 else None
                 if got is None:
                     self.stop.wait(0.05 if free <= 0 else 0)

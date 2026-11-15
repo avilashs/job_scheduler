@@ -50,7 +50,7 @@ One image, four processes: `python -m jobsched api | consumer | watcher | execut
 | Diagram element | Before | Now | Where | Notes |
 |---|---|---|---|---|
 | **LB + API Gateway**: authentication | design only | ✅ | `auth.py` | JWT bearer tokens, verified against an OIDC JWKS endpoint, a PEM key, or (dev) a shared secret. Claims: `tenant`, `roles` (`viewer`/`submitter`/`admin`), `aud`, `exp`. |
-| ... authorization | design only | ✅ | `auth.py`, `api.py` | Every query is scoped to the token's tenant (verified: another tenant gets 404 on get/edit/delete/trigger/runs/search). Viewers cannot write. A tenant cannot submit above its maximum priority. |
+| ... authorization | design only | ✅ | `auth.py`, `api.py` | Every query is scoped to the token's tenant (verified: another tenant gets 404 on get/edit/delete/trigger/runs, and an empty result from search). Viewers cannot write. A tenant cannot submit above its maximum priority. |
 | ... rate limiting | 1 mention | ✅ | `cache.py` | Per-tenant token bucket in Redis (Lua, atomic, shared by all API replicas), separate read/write buckets, `429` + `Retry-After`. Fails open if Redis is down. |
 | ... routing | n/a | ✅ Service | `deploy/control-plane-workloads/api.yaml` | A Kubernetes Service. Your ingress/load balancer goes in front; not shipped. |
 | **Job Service**: submit / edit jobs | none | ✅ | `api.py` | `POST/PUT /v1/jobs`, pause, resume, delete. Writes are asynchronous (command to Kafka, `202`); `GET` answers from a short-lived Redis copy until persisted. `Idempotency-Key` makes a retried POST create one job; `If-Match` gives optimistic edits. |
@@ -58,7 +58,7 @@ One image, four processes: `python -m jobsched api | consumer | watcher | execut
 | **Job Search Service** | none | ✅ | `api.py`, `db.py` | `GET /v1/search/jobs`: full-text over name, description, tags and type, plus filters (status, type, tag, schedule, priority range), tenant-scoped, paginated. *Analogy:* PostgreSQL full-text search instead of a separate search cluster, so there is no indexing lag; the query lives behind one function if you want Elasticsearch later. |
 | **Consumer Service** | none | ✅ | `consumer.py` | Single writer to the job DB. Consumes the `state` topic in batches, one transaction each, commits offsets after. Idempotent handlers: replays, duplicates and out-of-order events are safe. Poison commands go to `dead`. |
 | **Job DB** (`job_runs`, `jobs`) | DAG-oriented schema | ✅ | `schema/jobs.sql` | `jobs`, `job_runs`, plus `tenants` and an append-only `run_events` timeline. A unique run id per (job, scheduled time) makes duplicate triggers collapse. |
-| **Redis** (cache) | none | ✅ | `cache.py` | Holds: the exact-timestamp schedule, run payloads, cancel requests, the submit-time copy, rate-limit buckets, the Watcher's last-poll time. |
+| **Redis** (cache) | none | ✅ (loss is recovered) | `cache.py`, `watcher.py` | Holds: the exact-timestamp schedule, run payloads, cancel requests, the submit-time copy, rate-limit buckets, the Watcher's last-poll time. |
 | **Watcher Service**: poll every 20 s, publish due jobs | cron idea only | ✅ | `watcher.py` | Poll interval configurable (default 20 s). Leader-only polling through a PostgreSQL advisory lock; a standby takes over if the leader dies (verified). |
 | **Kafka `run` topic** | none | ✅ as 4 lanes | `bus.py` | `jobsched.run.urgent / high / normal / low`. |
 | **Kafka `retry` topic** | none | ✅ | `watcher.py` | The executor publishes failed attempts; the Watcher decides. |
@@ -99,6 +99,10 @@ who gets capacity and who is preempted when the cluster is full.
   finished).
 - **Triggers beyond the diagram:** manual (`POST /v1/jobs/{id}/trigger`), signed webhooks (HMAC, 5-minute replay window)
   and Kafka event triggers, all idempotent by key.
+- **Recovery after cache loss.** If Redis loses the in-flight schedule, the Watcher re-queues the missing runs from the
+  database (same run ids, so nothing duplicates); see DEPLOYMENT.md step 8.
+- **Saturated executors stay in their consumer groups** (partitions paused, polling continues), and each lane has its own
+  consumer group, so one lane's startup never rebalances the others.
 - **Ownership fencing.** When a run changes executor, only a newer report can take ownership, so a replayed report from the
   previous owner cannot take it back.
 - **Guardrails unchanged.** Everything the executor creates passes the cluster's admission policies, Pod Security,

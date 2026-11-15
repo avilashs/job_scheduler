@@ -23,7 +23,7 @@ Everything below is marked by how far it has actually been verified.
 | Control-plane RBAC | `deploy/control-plane/` | ✅ Ready | `can-i` matrix in the test suite. No identity can read Secrets. The tenant operator is confined. |
 | Tenant bundle | `deploy/tenants/tenant-acme/` | ✅ Ready, after you fill the placeholders (§2.2) | Applied. Quota exhaustion verified with real pods (7×16 CPU admitted, the 8th refused at 120). LimitRange defaults verified. |
 | Spark Operator values | `deploy/spark-operator/values-shard-0.yaml` | ✅ Ready | Chart v2.2.1 rendered with these values and applied in a server-side dry run. Webhook scoping and RBAC confirmed in the rendered output. |
-| Prometheus rules | `deploy/observability/prometheusrule.yaml` | ⚠️ Partial | Applied against the PrometheusRule CRD. The `kube_resourcequota` and apiserver metric names were checked against a live v1.33 apiserver. **Not** checked with `promtool`. All `jobsched_*` metrics depend on code that does not exist. |
+| Prometheus rules | `deploy/observability/prometheusrule.yaml` | ⚠️ Partial | Applied against the PrometheusRule CRD. The `kube_resourcequota` and apiserver metric names were checked against a live v1.33 apiserver. **Not** checked with `promtool`. The `jobsched.dispatch.alerts` group uses metric names defined in `jobsched/metrics.py` (their PromQL is not run through promtool); the older DAG-engine `jobsched_task_*` / `_shard_*` / `_informer_*` metrics belong to the unbuilt DAG engine. |
 | Postgres schema | `schema/metadata.sql` | ⚠️ Partial | Loads on PostgreSQL 16. Lease takeover and ledger admission were exercised. Row-level security and partition automation are **not** included (step 5). |
 | NetworkPolicies | `deploy/tenants/tenant-acme/networkpolicy.yaml` | ⚠️ Schema-valid only | **Enforcement not tested**: the verification environment had no CNI. Run the connectivity checks in step 9. |
 | Spark native mode (Job/CronJob driver, no operator) | `tools/jobsched-spark-submit`, VAPs 7–8 | ✅ Ready | **Real Apache Spark 3.5.3** ran in client mode against the test apiserver with only the tenant's `spark-driver` token, pointed at a driver pod the Job controller created. Spark created its executor pods, and admission accepted them: tier PriorityClass, `spark-executor` SA without a token, PSA restricted, LimitRange, quota (driver + 2 executors = 3 CPU / 4224Mi charged). After a `kill -9` of the driver, deleting the Job garbage-collected the driver and both orphaned executors within 1 s, and the quota returned to 0. Control runs: without the executor template, and with the permission-less `spark-executor` token, Spark was refused. The real executor pod is kept as a test fixture. 18 checks in total. |
@@ -324,10 +324,14 @@ promtool check rules <(kubectl get prometheusrule -n monitoring jobsched -o json
 (`JOBSCHED_MAX_CONCURRENT` each); the API by request rate; watchers stay at two (leader + standby).
 
 **Operational notes**
-- **Redis holds in-flight schedule state** (runs queued for release, retry backoffs, quota deferrals). The Watcher
-  advances a job's `next_run_at` as soon as a run is queued in Redis, so losing Redis (without persistence) loses those
-  runs. Run Redis with AOF persistence and a replica. Automatic recovery of such runs from the database is planned, not
-  built yet.
+- **Redis holds in-flight schedule state** (runs queued for release, retry backoffs). The Watcher advances a job's
+  `next_run_at` as soon as a run is queued there, so a Redis data loss would lose those runs. The leader Watcher therefore
+  reconciles against the database every poll: a scheduled run with no run row `JOBSCHED_RECOVER_GRACE_S` (default 60 s)
+  after its time, or a retry still waiting long after its backoff, is re-queued with the same deterministic run id
+  (verified by flushing Redis mid-flight). Still lost: runs *deferred for quota* that existed only in Redis; they stay
+  `QUEUED`. Run Redis with AOF persistence and a replica anyway.
+- **Executors at full capacity** pause their Kafka partitions but keep polling, so long jobs holding every slot do not get
+  the executor evicted from its consumer groups (verified with a 6 s poll limit and a 10 s hold).
 - A Pod Security rejection of a *pod* (as opposed to the Job) is not visible at Job creation, because Pod Security
   admits the Job with a warning and rejects the pods later. The run then ends when its `activeDeadlineSeconds` expires.
   The renderers produce compliant pods, so this only appears after a policy change.

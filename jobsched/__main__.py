@@ -35,6 +35,7 @@ def main(argv=None) -> int:
     elif cmd == "api":
         import uvicorn
         from .api import create_app
+        start_http_server(s.metrics_port)              # /metrics stays off the public API port
         uvicorn.run(create_app(s), host="0.0.0.0", port=int(os.environ.get("PORT", "8080")), log_level="info")
     elif cmd == "consumer":
         from .consumer import ConsumerService

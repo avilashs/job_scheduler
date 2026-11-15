@@ -13,6 +13,7 @@ class Settings:
     kafka_bootstrap: str = "localhost:9092"
     kafka_partitions: int = 6
     kafka_replication: int = 1
+    kafka_max_poll_interval_ms: int = 300000
     topic_prefix: str = "jobsched"
 
     # --- watcher: DB poll + exact-timestamp release + retries -------------------------------
@@ -26,6 +27,7 @@ class Settings:
     defer_max_s: float = 300.0
     defer_give_up_s: float = 3600.0
     run_payload_ttl_s: int = 604800
+    recover_grace_s: float = 60.0         # a scheduled run with no DB row after this long is re-queued (Redis loss recovery)
     cancel_ttl_s: int = 86400
 
     # --- priority lanes (Kafka has no per-message priority, so lanes are separate topics) ---
@@ -46,6 +48,7 @@ class Settings:
     rate_limit_write_per_min: int = 300
     webhook_key: str = "change-me"         # server secret; per-job webhook secrets are derived from it
     pending_ttl_s: int = 120
+    api_docs: bool = False                 # serve /docs and /openapi.json (off by default)
     tenant_cache_ttl_s: float = 15.0
 
     # --- executor ---------------------------------------------------------------------------

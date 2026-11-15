@@ -16,7 +16,6 @@ from datetime import datetime
 from typing import Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
-from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from . import db, metrics
 from .auth import Authenticator, Principal, make_dependencies
@@ -69,7 +68,8 @@ def create_app(s: Settings | None = None, *, pool=None, cache: Cache | None = No
         ensure_topics(s, topics)
         yield
 
-    app = FastAPI(title="jobsched", version="0.2.0", lifespan=lifespan,
+    app = FastAPI(title="jobsched", version="0.2.0", lifespan=lifespan, redoc_url=None,
+                  docs_url="/docs" if s.api_docs else None, openapi_url="/openapi.json" if s.api_docs else None,
                   description="Submit, schedule, prioritise, search, cancel and inspect jobs.")
     tenants: dict[str, tuple[float, dict]] = {}
 
@@ -341,9 +341,5 @@ def create_app(s: Settings | None = None, *, pool=None, cache: Cache | None = No
         if not all(status.values()):
             response.status_code = 503
         return status
-
-    @app.get("/metrics")
-    def prometheus():
-        return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
     return app
