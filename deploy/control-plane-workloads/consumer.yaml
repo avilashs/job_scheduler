@@ -1,0 +1,69 @@
+# Consumer Service: the ONLY component with write access to the job database (give it the writer DSN).
+# Scale up to the number of partitions of the <prefix>.state topic; each job's commands stay ordered on one partition.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jobsched-consumer
+  namespace: jobsched-system
+  labels: { app.kubernetes.io/name: jobsched, app.kubernetes.io/component: consumer }
+spec:
+  replicas: 2
+  strategy: { rollingUpdate: { maxUnavailable: 0, maxSurge: 1 } }
+  selector:
+    matchLabels: { app.kubernetes.io/name: jobsched, app.kubernetes.io/component: consumer }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: jobsched, app.kubernetes.io/component: consumer }
+      annotations: { prometheus.io/scrape: "true", prometheus.io/port: "9090" }
+    spec:
+      serviceAccountName: jobsched-consumer
+      automountServiceAccountToken: false
+      priorityClassName: jobsched-control-plane
+      terminationGracePeriodSeconds: 30
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: { app.kubernetes.io/component: consumer }
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: consumer
+          image: ghcr.io/avilashs/jobsched:0.2.0
+          args: ["consumer"]
+          envFrom:
+            - configMapRef: { name: jobsched-config }
+          env:
+            - name: JOBSCHED_KAFKA_BOOTSTRAP
+              valueFrom: { secretKeyRef: { name: jobsched-kafka, key: bootstrap } }
+            - name: JOBSCHED_REDIS_URL
+              valueFrom: { secretKeyRef: { name: jobsched-redis, key: url } }
+            - name: JOBSCHED_DATABASE_URL
+              valueFrom: { secretKeyRef: { name: jobsched-db, key: dsn } }
+          ports:
+            - { name: metrics, containerPort: 9090 }
+          readinessProbe: { tcpSocket: { port: metrics }, periodSeconds: 5 }
+          livenessProbe: { tcpSocket: { port: metrics }, periodSeconds: 10, failureThreshold: 6 }
+          resources:
+            requests: { cpu: 250m, memory: 256Mi }
+            limits: { memory: 512Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - { name: tmp, emptyDir: { sizeLimit: 64Mi } }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: { name: jobsched-consumer, namespace: jobsched-system }
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: { app.kubernetes.io/name: jobsched, app.kubernetes.io/component: consumer }

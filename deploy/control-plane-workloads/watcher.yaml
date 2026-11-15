@@ -1,0 +1,69 @@
+# Watcher Service: polls the DB (leader only, via a PostgreSQL advisory lock), releases due runs to Kafka at their exact
+# timestamp, decides retries / dead letters, and re-queues the runs of dead executors. Two replicas: leader + standby.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jobsched-watcher
+  namespace: jobsched-system
+  labels: { app.kubernetes.io/name: jobsched, app.kubernetes.io/component: watcher }
+spec:
+  replicas: 2
+  strategy: { rollingUpdate: { maxUnavailable: 0, maxSurge: 1 } }
+  selector:
+    matchLabels: { app.kubernetes.io/name: jobsched, app.kubernetes.io/component: watcher }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: jobsched, app.kubernetes.io/component: watcher }
+      annotations: { prometheus.io/scrape: "true", prometheus.io/port: "9090" }
+    spec:
+      serviceAccountName: jobsched-watcher
+      automountServiceAccountToken: true
+      priorityClassName: jobsched-control-plane
+      terminationGracePeriodSeconds: 30
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: { app.kubernetes.io/component: watcher }
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: watcher
+          image: ghcr.io/avilashs/jobsched:0.2.0
+          args: ["watcher"]
+          envFrom:
+            - configMapRef: { name: jobsched-config }
+          env:
+            - name: JOBSCHED_KAFKA_BOOTSTRAP
+              valueFrom: { secretKeyRef: { name: jobsched-kafka, key: bootstrap } }
+            - name: JOBSCHED_REDIS_URL
+              valueFrom: { secretKeyRef: { name: jobsched-redis, key: url } }
+            - name: JOBSCHED_DATABASE_URL
+              valueFrom: { secretKeyRef: { name: jobsched-db, key: dsn-reader } }
+          ports:
+            - { name: metrics, containerPort: 9090 }
+          readinessProbe: { tcpSocket: { port: metrics }, periodSeconds: 5 }
+          livenessProbe: { tcpSocket: { port: metrics }, periodSeconds: 10, failureThreshold: 6 }
+          resources:
+            requests: { cpu: 250m, memory: 256Mi }
+            limits: { memory: 512Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - { name: tmp, emptyDir: { sizeLimit: 64Mi } }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: { name: jobsched-watcher, namespace: jobsched-system }
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: { app.kubernetes.io/name: jobsched, app.kubernetes.io/component: watcher }

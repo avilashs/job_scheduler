@@ -1,0 +1,68 @@
+# Starting point for the control-plane namespace: deny everything, then allow what each component needs.
+# REPLACE the placeholder selectors/CIDRs with where your Kafka, Redis, PostgreSQL, ingress controller and apiserver live.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: default-deny-all, namespace: jobsched-system }
+spec: { podSelector: {}, policyTypes: ["Ingress", "Egress"] }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: allow-dns, namespace: jobsched-system }
+spec:
+  podSelector: {}
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+          podSelector: { matchLabels: { k8s-app: kube-dns } }
+      ports: [{ protocol: UDP, port: 53 }, { protocol: TCP, port: 53 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: allow-api-ingress, namespace: jobsched-system }
+spec:
+  podSelector: { matchLabels: { app.kubernetes.io/component: api } }
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: ingress-nginx } }      # placeholder: your ingress controller
+      ports: [{ protocol: TCP, port: 8080 }]
+    - from:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: tenant-acme } }        # task output callbacks (add one per tenant)
+      ports: [{ protocol: TCP, port: 8080 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: allow-metrics-scrape, namespace: jobsched-system }
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: monitoring } }
+      ports: [{ protocol: TCP, port: 9090 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: allow-backing-services, namespace: jobsched-system }
+spec:
+  podSelector: { matchLabels: { app.kubernetes.io/name: jobsched } }
+  policyTypes: ["Egress"]
+  egress:
+    - to: [{ ipBlock: { cidr: 10.20.0.0/16 } }]          # placeholder: the subnet of Kafka, Redis and PostgreSQL
+      ports:
+        - { protocol: TCP, port: 9092 }
+        - { protocol: TCP, port: 6379 }
+        - { protocol: TCP, port: 5432 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: allow-kube-apiserver, namespace: jobsched-system }
+spec:
+  podSelector:
+    matchExpressions:
+      - { key: app.kubernetes.io/component, operator: In, values: ["watcher", "executor"] }
+  policyTypes: ["Egress"]
+  egress:
+    - to: [{ ipBlock: { cidr: 10.0.0.0/28 } }]           # placeholder: kube-apiserver endpoint IPs
+      ports: [{ protocol: TCP, port: 443 }, { protocol: TCP, port: 6443 }]

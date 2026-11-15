@@ -1,0 +1,12 @@
+# Runtime dependencies, pinned to the versions the test suite ran against (Python 3.13).
+confluent-kafka==2.16.1
+croniter==7.0.0
+fastapi==0.163.0
+kubernetes==37.0.2
+prometheus-client==0.26.0
+psycopg[binary,pool]==3.3.9
+pydantic==2.14.3
+PyJWT==2.15.1
+PyYAML==6.0.3
+redis==8.1.0
+uvicorn==0.54.0

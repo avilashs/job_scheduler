@@ -83,7 +83,12 @@ flowchart LR
 
 ### 1.1 Control-plane components
 
-All components ship as one Go binary, run in different modes (`--mode=api|trigger|scheduler|submitter|syncer`).
+> **Implementation status.** The dispatch layer of this design is built as a Python service, one image run in four modes
+> (`python -m jobsched api | consumer | watcher | executor`): see [§1.6](#16-job-dispatch-pipeline-implemented) and
+> [DIAGRAM-MAPPING.md](DIAGRAM-MAPPING.md). The component names in the table below are the original DAG-engine design;
+> the DAG layer (task dependencies, output passing, the footprint ledger) is **not built yet**. Where the implementation
+> differs, the table row says so.
+
 Each mode is its own Deployment so it can scale and fail on its own.
 
 | Component | Responsibility | Scaling / HA model |
@@ -174,6 +179,29 @@ condition or eviction reason maps to `PREEMPTED`.
 Downstream tasks consume outputs through templating in the DAG spec (`{{ tasks.ingest.outputs.row_count }}`).
 The values are injected as Spark `arguments`/`sparkConf`, or as container args and env.
 They are **never** placed in Secrets, so the control plane needs no Secret permissions.
+
+### 1.6 Job dispatch pipeline (implemented)
+
+The part of the design that submits, schedules, prioritises, runs, retries and cancels **individual jobs** is implemented
+in `jobsched/`. It follows the reference architecture in [DIAGRAM-MAPPING.md](DIAGRAM-MAPPING.md) (read that for the
+element-by-element mapping, the verification evidence, and the open interpretations) and is deployed by
+`deploy/control-plane-workloads/`. API: [API.md](API.md).
+
+| Design component (§1.1) | Implemented as | Difference |
+|---|---|---|
+| API Gateway | `api` (Job Service + Job Search Service; JWT/OIDC, tenant + role authorization, Redis rate limiting) | Jobs, not DAGs. Writes are asynchronous (Kafka, `202`). |
+| Trigger Service | `watcher` (cron / one-shot polling) + API (manual, webhook) + Kafka event triggers | One Redis sorted set gives exact-timestamp release; run ids are idempotent. |
+| Scheduler (admission, queues) | `watcher` + `executor` | **Priority lanes** (Kafka topics, weights 100:10:1) replace the per-tenant deficit-round-robin queue; quota admission is an advisory pre-check in the executor, not a DB ledger. |
+| Submitter + State Syncer | `executor` | One process submits and tracks, with a single label-filtered Job watch. |
+| Reconciler / GC | `watcher` (executor-lease sweeper) | Re-queues runs of dead executors; the next executor **adopts** the still-running Job. No orphan/LOST sweep. |
+| Metadata DB + outbox | PostgreSQL (`schema/jobs.sql`) written only by the `consumer` (Consumer Service) | Commands arrive on a Kafka topic instead of an outbox table. |
+| Distributed locking | PostgreSQL advisory lock (leader), deterministic run ids, deterministic Kubernetes names | Replaces shard leases: the dispatch layer has no per-shard state to fence. |
+
+**What a run looks like:** `QUEUED` → `RUNNING` → `SUCCESS`, or `RETRYING` (counted, with exponential backoff) → `QUEUED`
+again, ending `FAILED` + dead-lettered. All of it, including every attempt's timeline, is queryable through the API.
+
+**How it relates to the DAG layer:** a DAG task would be a job submitted through this pipeline, so the DAG engine only
+adds dependency tracking and output passing on top. That engine is the largest piece still unbuilt.
 
 ---
 
