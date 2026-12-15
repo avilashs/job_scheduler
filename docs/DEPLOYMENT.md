@@ -9,10 +9,10 @@
 
 ### 1.1 What this repository is
 
-This repository contains the **design** ([ARCHITECTURE.md](ARCHITECTURE.md)) and the **cluster-side configuration**
-that enforces tenant isolation. It does **not** contain the scheduler application: no API, trigger service,
-scheduler, submitter, syncer or Tenant Operator code, and no container image. Everything below is marked
-by how far it has actually been verified.
+This repository contains the **design** ([ARCHITECTURE.md](ARCHITECTURE.md)), the **cluster-side configuration** that
+enforces tenant isolation, and the **job dispatch service** (`jobsched/`: API, Consumer Service, Watcher, Executor; see
+[DIAGRAM-MAPPING.md](DIAGRAM-MAPPING.md)). It does **not** contain the DAG dependency engine or the Tenant Operator.
+Everything below is marked by how far it has actually been verified.
 
 | Component | Files | Status | Evidence |
 |---|---|---|---|
@@ -23,12 +23,14 @@ by how far it has actually been verified.
 | Control-plane RBAC | `deploy/control-plane/` | ✅ Ready | `can-i` matrix in the test suite. No identity can read Secrets. The tenant operator is confined. |
 | Tenant bundle | `deploy/tenants/tenant-acme/` | ✅ Ready, after you fill the placeholders (§2.2) | Applied. Quota exhaustion verified with real pods (7×16 CPU admitted, the 8th refused at 120). LimitRange defaults verified. |
 | Spark Operator values | `deploy/spark-operator/values-shard-0.yaml` | ✅ Ready | Chart v2.2.1 rendered with these values and applied in a server-side dry run. Webhook scoping and RBAC confirmed in the rendered output. |
-| Prometheus rules | `deploy/observability/prometheusrule.yaml` | ⚠️ Partial | Applied against the PrometheusRule CRD. The `kube_resourcequota` and apiserver metric names were checked against a live v1.33 apiserver. **Not** checked with `promtool`. All `jobsched_*` metrics depend on code that does not exist. |
+| Prometheus rules | `deploy/observability/prometheusrule.yaml` | ⚠️ Partial | Applied against the PrometheusRule CRD. The `kube_resourcequota` and apiserver metric names were checked against a live v1.33 apiserver. **Not** checked with `promtool`. The `jobsched.dispatch.alerts` group uses metric names defined in `jobsched/metrics.py` (their PromQL is not run through promtool); the older DAG-engine `jobsched_task_*` / `_shard_*` / `_informer_*` metrics belong to the unbuilt DAG engine. |
 | Postgres schema | `schema/metadata.sql` | ⚠️ Partial | Loads on PostgreSQL 16. Lease takeover and ledger admission were exercised. Row-level security and partition automation are **not** included (step 5). |
 | NetworkPolicies | `deploy/tenants/tenant-acme/networkpolicy.yaml` | ⚠️ Schema-valid only | **Enforcement not tested**: the verification environment had no CNI. Run the connectivity checks in step 9. |
 | Spark native mode (Job/CronJob driver, no operator) | `tools/jobsched-spark-submit`, VAPs 7–8 | ✅ Ready | **Real Apache Spark 3.5.3** ran in client mode against the test apiserver with only the tenant's `spark-driver` token, pointed at a driver pod the Job controller created. Spark created its executor pods, and admission accepted them: tier PriorityClass, `spark-executor` SA without a token, PSA restricted, LimitRange, quota (driver + 2 executors = 3 CPU / 4224Mi charged). After a `kill -9` of the driver, deleting the Job garbage-collected the driver and both orphaned executors within 1 s, and the quota returned to 0. Control runs: without the executor template, and with the permission-less `spark-executor` token, Spark was refused. The real executor pod is kept as a test fixture. 18 checks in total. |
 | Spark cron scheduling (interim) | `examples/scheduled-sparkapplication.yaml`, `deploy/tenants/*/scheduling-interim.yaml`, VAP 6 | ✅ Ready, through the Spark Operator's `ScheduledSparkApplication` (§4) | 20 checks: template rules, frequency, concurrency and retry bounds. A replayed cron tick (the run the operator creates, built the way the v2.2.1 controller source builds it) was admitted under the operator's identity. The operator's cron firing itself was not run here. |
-| Scheduler / API / submitter / syncer / triggers | — | ❌ **Not implemented** | Only `deploy/control-plane-workloads/scheduler.yaml` exists, as a reference shape. Its image does not exist. |
+| Job dispatch service (`api`, `consumer`, `watcher`, `executor`) | `jobsched/`, `schema/jobs.sql`, `deploy/control-plane-workloads/` | ✅ Ready for staging | **91** automated tests (35 unit + 56 end-to-end; see §6), plus the 77 guardrail checks, against real Kafka 3.9, Redis, PostgreSQL 16 and a real Kubernetes v1.33 API server with this repo's guardrails: priority lanes (100:10:1, urgent first), exact-timestamp release, retry/backoff/dead letter, cancel, executor death and adoption, quota deferral, two watchers with leader failover, all three job types through the API, triggers, auth and rate limiting. The four components also ran as separate OS processes, and the image was built and run (user 10001). **Not verified:** real pod execution (no kubelet; tests play the kubelet), the S3 download, a multi-broker Kafka, load/throughput. |
+| Dispatch image | `Dockerfile` | ✅ Builds and runs | Built and started (migrate, API) in the sandbox with its proxy CA injected as a build secret. Publish it to your own registry; the manifests reference `ghcr.io/avilashs/jobsched:0.2.0`. |
+| DAG dependency engine | — | ❌ **Not implemented** | The dispatch pipeline runs independent jobs. |
 | Tenant Operator | — | ❌ **Not implemented** | Onboarding is manual (step 6) until it exists. |
 
 ### 1.2 Defects found and fixed in this review
@@ -268,18 +270,75 @@ kube-state-metrics, so it works before the scheduler exists. Before production, 
 promtool check rules <(kubectl get prometheusrule -n monitoring jobsched -o jsonpath='{.spec}' | python3 -c 'import sys,json,yaml;print(yaml.safe_dump(json.load(sys.stdin)))')
 ```
 
-### Step 8: Scheduler control plane (**blocked: not implemented**)
+### Step 8: Job dispatch service
 
-When the implementation and image exist:
+**Prerequisites you provision** (not shipped): Apache Kafka (3.x, replication ≥ 3 in production), Redis 7, PostgreSQL ≥ 15
+(`UNIQUE NULLS NOT DISTINCT` is used by the older schema; this one needs ≥ 12), an OIDC provider that issues JWTs with
+`tenant`, `roles` and `aud` claims, and an ingress or load balancer for the `jobsched-api` Service.
 
-```bash
-kubectl apply --server-side -f deploy/control-plane-workloads/
-```
+1. **Image.** Build and push it (adjust the tag in `deploy/control-plane-workloads/*.yaml`):
 
-Deploy in this order: API, then trigger service, then scheduler and syncer, then submitter. Each must reach Ready.
-The scheduler is Ready only once its informers have synced and it holds at least one shard. Each mode runs as its
-own Deployment under its own ServiceAccount: the scheduler and syncer as `jobsched-watcher`, the submitter as
-`jobsched-submitter`, the API as `jobsched-api`.
+   ```bash
+   docker build -t registry.example.com/jobsched:0.2.0 . && docker push registry.example.com/jobsched:0.2.0
+   ```
+
+2. **Secrets** (names are fixed by the manifests; see the header of `config.yaml`):
+
+   ```bash
+   kubectl -n jobsched-system create secret generic jobsched-db --from-literal=dsn='postgresql://jobsched_writer:...@db/jobsched' --from-literal=dsn-reader='postgresql://jobsched_reader:...@db/jobsched' --from-literal=dsn-admin='postgresql://admin:...@db/jobsched'
+   ```
+
+   ```bash
+   kubectl -n jobsched-system create secret generic jobsched-redis --from-literal=url='redis://:password@redis:6379/0'
+   kubectl -n jobsched-system create secret generic jobsched-kafka --from-literal=bootstrap='broker-1:9092,broker-2:9092'
+   kubectl -n jobsched-system create secret generic jobsched-auth --from-literal=jwks-url='https://idp.example.com/.well-known/jwks.json' --from-literal=issuer='https://idp.example.com/' --from-literal=webhook-key="$(openssl rand -hex 32)"
+   ```
+
+   Give the `jobsched_writer` role to the consumer **only**: it is the single writer of the job tables (grants are in the
+   header of `schema/jobs.sql`).
+3. **Schema**, once per release, before the components:
+
+   ```bash
+   kubectl apply -f deploy/control-plane-workloads/config.yaml -f deploy/control-plane-workloads/migrate-job.yaml
+   kubectl -n jobsched-system wait --for=condition=complete job/jobsched-migrate --timeout=120s
+   ```
+
+4. **Tenants.** Insert one row per onboarded tenant (this is what the Tenant Operator will automate):
+
+   ```sql
+   INSERT INTO tenants (tenant_id, namespace, max_priority) VALUES ('acme', 'tenant-acme', 100);
+   ```
+
+5. **Components**, in this order: consumer, watcher, executor, API. Each must reach Ready.
+
+   ```bash
+   kubectl apply -f deploy/control-plane-workloads/consumer.yaml -f deploy/control-plane-workloads/watcher.yaml -f deploy/control-plane-workloads/executor.yaml -f deploy/control-plane-workloads/api.yaml
+   ```
+
+   Then adapt and apply `networkpolicy.yaml` (its backing-service and apiserver addresses are placeholders).
+6. **Check:** the watcher polls (`jobsched_watcher_last_poll_timestamp_seconds` advances), executors heartbeat
+   (`kubectl -n jobsched-system get leases -l jobsched.io/component=executor`), then submit the smoke job in
+   [API.md](API.md) and watch it reach `SUCCESS`.
+
+**Scaling:** consumers up to the partition count of the `state` topic; executors by concurrent runs
+(`JOBSCHED_MAX_CONCURRENT` each); the API by request rate; watchers stay at two (leader + standby).
+
+**Operational notes**
+- **Redis holds in-flight schedule state** (runs queued for release, retry backoffs). The Watcher advances a job's
+  `next_run_at` as soon as a run is queued there, so a Redis data loss would lose those runs. The leader Watcher therefore
+  reconciles against the database every poll: a scheduled run with no run row `JOBSCHED_RECOVER_GRACE_S` (default 60 s)
+  after its time, or a retry still waiting long after its backoff, is re-queued with the same deterministic run id
+  (verified by flushing Redis mid-flight). Runs *deferred for quota* that were lost with Redis stay `QUEUED` until the queue
+  sweeper (below) requeues or expires them. Run Redis with AOF persistence and a replica anyway.
+- **Queued runs do not wait forever.** After `JOBSCHED_QUEUE_TIMEOUT_S` (default 1 h, per-job override) a run still in `QUEUED` is
+  moved back to scheduled (up to `JOBSCHED_MAX_REQUEUES`, default 3) and then expired, and each transition is published on the
+  `<prefix>.notify` topic. Nothing in this repo consumes that topic: connect your chat / e-mail / paging bridge to it
+  (message format in API.md).
+- **Executors at full capacity** pause their Kafka partitions but keep polling, so long jobs holding every slot do not get
+  the executor evicted from its consumer groups (verified with a 6 s poll limit and a 10 s hold).
+- A Pod Security rejection of a *pod* (as opposed to the Job) is not visible at Job creation, because Pod Security
+  admits the Job with a warning and rejects the pods later. The run then ends when its `activeDeadlineSeconds` expires.
+  The renderers produce compliant pods, so this only appears after a policy change.
 
 ### Step 9: Verify
 

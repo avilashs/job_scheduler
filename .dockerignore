@@ -1,0 +1,9 @@
+.git
+tests
+docs
+deploy
+examples
+tools
+test
+**/__pycache__
+*.pyc

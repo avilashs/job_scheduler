@@ -1,0 +1,32 @@
+# Non-secret settings, shared by every component. Secrets are NOT here: see the Secret names referenced in the Deployments.
+#   jobsched-db     key: dsn            postgresql://jobsched_writer:...@host/jobsched   (consumer)
+#                   key: dsn-reader     postgresql://jobsched_reader:...@host/jobsched   (api, watcher)
+#   jobsched-redis  key: url            redis://:password@host:6379/0
+#   jobsched-kafka  key: bootstrap      broker-1:9092,broker-2:9092
+#   jobsched-auth   key: jwks-url       https://idp.example.com/.well-known/jwks.json   (OIDC)
+#                   key: issuer         https://idp.example.com/
+#                   key: webhook-key    random 32+ bytes, derives per-job webhook secrets
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: jobsched-config, namespace: jobsched-system }
+data:
+  JOBSCHED_TOPIC_PREFIX: jobsched
+  JOBSCHED_KAFKA_PARTITIONS: "12"
+  JOBSCHED_KAFKA_REPLICATION: "3"
+  JOBSCHED_POLL_INTERVAL_S: "20"
+  JOBSCHED_RELEASE_TICK_S: "0.5"
+  JOBSCHED_LANE_WEIGHTS: "high:100,normal:10,low:1"
+  JOBSCHED_MIN_CRON_INTERVAL_S: "60"
+  JOBSCHED_MAX_CONCURRENT: "20"
+  JOBSCHED_QUEUE_TIMEOUT_S: "3600"          # a run may wait this long in QUEUED (a job can override; 0 = never) ...
+  JOBSCHED_QUEUE_TIMEOUT_ACTION: requeue    # ... then it is moved back to scheduled (requeue) or removed (expire) ...
+  JOBSCHED_MAX_REQUEUES: "3"                # ... and expires after this many requeues. Every transition is notified on <prefix>.notify
+  JOBSCHED_REQUEUE_DELAY_S: "30"
+  JOBSCHED_LEASE_NAMESPACE: jobsched-system
+  JOBSCHED_LEASE_DURATION_S: "15"
+  JOBSCHED_LEASE_RENEW_S: "5"
+  JOBSCHED_JWT_ALGORITHMS: RS256
+  JOBSCHED_JWT_AUDIENCE: jobsched
+  JOBSCHED_SCRIPT_FETCH_IMAGE: amazon/aws-cli:2.17.52
+  JOBSCHED_PYTHON_IMAGE: python:3.12-slim
+  JOBSCHED_SPARK_IMAGE: docker.io/library/spark:3.5.3

@@ -1,0 +1,84 @@
+# Job Service + Job Search Service + gateway concerns (JWT/OIDC auth, tenant authorization, Redis rate limiting).
+# Stateless: scale on request rate. Put your ingress / load balancer in front of the Service.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jobsched-api
+  namespace: jobsched-system
+  labels: { app.kubernetes.io/name: jobsched, app.kubernetes.io/component: api }
+spec:
+  replicas: 3
+  strategy: { rollingUpdate: { maxUnavailable: 0, maxSurge: 1 } }
+  selector:
+    matchLabels: { app.kubernetes.io/name: jobsched, app.kubernetes.io/component: api }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: jobsched, app.kubernetes.io/component: api }
+      annotations: { prometheus.io/scrape: "true", prometheus.io/port: "9090" }
+    spec:
+      serviceAccountName: jobsched-api
+      automountServiceAccountToken: false
+      priorityClassName: jobsched-control-plane
+      terminationGracePeriodSeconds: 30
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: { app.kubernetes.io/component: api }
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: api
+          image: ghcr.io/avilashs/jobsched:0.2.0
+          args: ["api"]
+          envFrom:
+            - configMapRef: { name: jobsched-config }
+          env:
+            - name: JOBSCHED_KAFKA_BOOTSTRAP
+              valueFrom: { secretKeyRef: { name: jobsched-kafka, key: bootstrap } }
+            - name: JOBSCHED_REDIS_URL
+              valueFrom: { secretKeyRef: { name: jobsched-redis, key: url } }
+            - name: JOBSCHED_DATABASE_URL
+              valueFrom: { secretKeyRef: { name: jobsched-db, key: dsn-reader } }
+            - name: JOBSCHED_JWT_JWKS_URL
+              valueFrom: { secretKeyRef: { name: jobsched-auth, key: jwks-url } }
+            - name: JOBSCHED_JWT_ISSUER
+              valueFrom: { secretKeyRef: { name: jobsched-auth, key: issuer } }
+            - name: JOBSCHED_WEBHOOK_KEY
+              valueFrom: { secretKeyRef: { name: jobsched-auth, key: webhook-key } }
+          ports:
+            - { name: metrics, containerPort: 9090 }
+            - { name: http, containerPort: 8080 }
+          readinessProbe: { httpGet: { path: /readyz, port: http }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 10, failureThreshold: 3 }
+          resources:
+            requests: { cpu: 250m, memory: 256Mi }
+            limits: { memory: 512Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - { name: tmp, emptyDir: { sizeLimit: 64Mi } }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: { name: jobsched-api, namespace: jobsched-system }
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: { app.kubernetes.io/name: jobsched, app.kubernetes.io/component: api }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: jobsched-api, namespace: jobsched-system, labels: { app.kubernetes.io/component: api } }
+spec:
+  selector: { app.kubernetes.io/name: jobsched, app.kubernetes.io/component: api }
+  ports:
+    - { name: http, port: 80, targetPort: http }

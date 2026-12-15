@@ -16,6 +16,12 @@ apiVersion: v1
 kind: ServiceAccount
 metadata: { name: jobsched-api, namespace: jobsched-system }
 ---
+# The Consumer Service talks to PostgreSQL, Kafka and Redis only; it has no Kubernetes permissions at all.
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: jobsched-consumer, namespace: jobsched-system }
+automountServiceAccountToken: false
+---
 # The API validates task-output callbacks (projected SA tokens) with TokenReview.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -190,3 +196,32 @@ rules:
   - apiGroups: ["batch"]
     resources: ["jobs"]
     verbs: ["get", "list", "watch", "delete"]
+---
+# Executors (jobsched-submitter) also watch Jobs and read pod results cluster-wide, with one label-filtered watch
+# per executor replica (ARCHITECTURE.md section 6.1). Read-only: this adds no write access.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: jobsched-submitter-read
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: jobsched-watcher }
+subjects:
+  - { kind: ServiceAccount, name: jobsched-submitter, namespace: jobsched-system }
+---
+# Executor heartbeats are coordination.k8s.io Leases: one small object per executor replica, renewed every few
+# seconds (the Kubernetes-native analogue of ephemeral ZooKeeper nodes). Executors write their own; the Watcher
+# lists them to find dead executors and deletes the stale ones.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: jobsched-leases, namespace: jobsched-system }
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: jobsched-leases, namespace: jobsched-system }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: jobsched-leases }
+subjects:
+  - { kind: ServiceAccount, name: jobsched-submitter, namespace: jobsched-system }
+  - { kind: ServiceAccount, name: jobsched-watcher, namespace: jobsched-system }

@@ -1,0 +1,70 @@
+# Job Consumer Service + Job Executor: pull runs from the priority lanes, create the Kubernetes Jobs, track them with one
+# watch, heartbeat through a Lease, honour cancel requests. Scale on the number of concurrent runs
+# (JOBSCHED_MAX_CONCURRENT per replica). A replica that dies is detected by its expired Lease and its runs are adopted.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jobsched-executor
+  namespace: jobsched-system
+  labels: { app.kubernetes.io/name: jobsched, app.kubernetes.io/component: executor }
+spec:
+  replicas: 3
+  strategy: { rollingUpdate: { maxUnavailable: 0, maxSurge: 1 } }
+  selector:
+    matchLabels: { app.kubernetes.io/name: jobsched, app.kubernetes.io/component: executor }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: jobsched, app.kubernetes.io/component: executor }
+      annotations: { prometheus.io/scrape: "true", prometheus.io/port: "9090" }
+    spec:
+      serviceAccountName: jobsched-submitter
+      automountServiceAccountToken: true
+      priorityClassName: jobsched-control-plane
+      terminationGracePeriodSeconds: 45
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: { app.kubernetes.io/component: executor }
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: executor
+          image: ghcr.io/avilashs/jobsched:0.2.0
+          args: ["executor"]
+          envFrom:
+            - configMapRef: { name: jobsched-config }
+          env:
+            - name: JOBSCHED_KAFKA_BOOTSTRAP
+              valueFrom: { secretKeyRef: { name: jobsched-kafka, key: bootstrap } }
+            - name: JOBSCHED_REDIS_URL
+              valueFrom: { secretKeyRef: { name: jobsched-redis, key: url } }
+            - name: JOBSCHED_EXECUTOR_ID
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+          ports:
+            - { name: metrics, containerPort: 9090 }
+          readinessProbe: { tcpSocket: { port: metrics }, periodSeconds: 5 }
+          livenessProbe: { tcpSocket: { port: metrics }, periodSeconds: 10, failureThreshold: 6 }
+          resources:
+            requests: { cpu: 500m, memory: 512Mi }
+            limits: { memory: 1Gi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - { name: tmp, emptyDir: { sizeLimit: 64Mi } }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: { name: jobsched-executor, namespace: jobsched-system }
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: { app.kubernetes.io/name: jobsched, app.kubernetes.io/component: executor }

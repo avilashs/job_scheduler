@@ -1,0 +1,21 @@
+# Applies schema/jobs.sql (idempotent). Run once per release before rolling out the components.
+# Needs a DSN with DDL rights, which is NOT the consumer's runtime DSN.
+apiVersion: batch/v1
+kind: Job
+metadata: { name: jobsched-migrate, namespace: jobsched-system }
+spec:
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 3600
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, runAsUser: 10001, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: migrate
+          image: ghcr.io/avilashs/jobsched:0.2.0
+          args: ["migrate"]
+          env:
+            - name: JOBSCHED_DATABASE_URL
+              valueFrom: { secretKeyRef: { name: jobsched-db, key: dsn-admin } }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ["ALL"] } }

@@ -119,3 +119,53 @@ spec:
           labels: { severity: warning }
           annotations:
             summary: "{{ $labels.resource }} object count {{ $value }}: check TTLs / GC."
+
+    # Alerts on metrics the dispatch pipeline (jobsched/) actually exports. The DAG-era jobsched_* names above
+    # (jobsched_task_*, jobsched_shard_*, jobsched_informer_*) belong to the DAG engine, which is not built yet.
+    - name: jobsched.dispatch.alerts
+      rules:
+        - alert: JobschedWatcherStalled
+          # only the leader sets the gauge, so take the max across replicas; 3 missed polls of the 20s interval
+          expr: time() - max(jobsched_watcher_last_poll_timestamp_seconds) > 60
+          for: 2m
+          labels: { severity: critical }
+          annotations:
+            summary: "No watcher has polled the job DB for {{ $value | humanizeDuration }}: scheduled jobs are not being released."
+        - alert: JobschedScheduleLagHigh
+          expr: histogram_quantile(0.99, sum by (le) (rate(jobsched_schedule_lag_seconds_bucket[5m]))) > 5
+          for: 10m
+          labels: { severity: warning }
+          annotations:
+            summary: "p99 delay between a job's due time and its publication is {{ $value | humanizeDuration }}."
+        - alert: JobschedDeadLetters
+          expr: sum by (reason) (increase(jobsched_dead_letters_total[15m])) > 0
+          labels: { severity: warning }
+          annotations:
+            summary: "Runs were dead-lettered ({{ $labels.reason }}). Inspect with GET /v1/runs?dead=true."
+        - alert: JobschedRunsExpiredInQueue
+          expr: sum(increase(jobsched_queue_expired_total[15m])) > 0
+          labels: { severity: warning }
+          annotations:
+            summary: "Queued runs expired without ever starting. Check executor capacity and tenant quotas (details on the notify topic)."
+        - alert: JobschedQueueBacklogRequeues
+          expr: sum(increase(jobsched_queue_requeued_total[30m])) > 10
+          labels: { severity: warning }
+          annotations:
+            summary: "Many queued runs are being requeued: runs are waiting longer than their queue timeout."
+        - alert: JobschedExecutorLost
+          expr: increase(jobsched_run_adoptions_total[15m]) > 0
+          labels: { severity: warning }
+          annotations:
+            summary: "Runs were adopted from an executor that stopped heartbeating."
+        - alert: JobschedTenantsWaitingForQuota
+          expr: increase(jobsched_quota_deferrals_total[15m]) > 50
+          for: 15m
+          labels: { severity: warning }
+          annotations:
+            summary: "Many submissions are being deferred because tenant quotas are exhausted."
+        - alert: JobschedApiRateLimiting
+          expr: sum by (tenant) (rate(jobsched_api_rate_limited_total[5m])) > 0.5
+          for: 10m
+          labels: { severity: info }
+          annotations:
+            summary: "Tenant {{ $labels.tenant }} is being rate limited."
